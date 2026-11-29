@@ -1066,7 +1066,8 @@ def wait_for_job(headnode_url, job_id, branch=None):
                                             except Exception:
                                                 pass
                                                 
-                                        diag_lines.append(f"      ● {w['hostname']} : BUSY with {active_job['username']} [{active_job['repo'].split('/')[-1]}] ({duration_str}, remaining {remaining_str}) [{w['total_ram_gb']:.0f}GB RAM, {worker_vram:.0f}GB VRAM]")
+                                        aj_prio = active_job.get('scheduling_priority') or active_job.get('priority') or 'normal'
+                                        diag_lines.append(f"      ● {w['hostname']} : BUSY with {active_job['username']} [{active_job['repo'].split('/')[-1]}] [prio={aj_prio}] ({duration_str}, remaining {remaining_str}) [{w['total_ram_gb']:.0f}GB RAM, {worker_vram:.0f}GB VRAM]")
                                     else:
                                         diag_lines.append(f"      ○ {w['hostname']} : IDLE ({w['total_ram_gb']:.0f}GB RAM, {w.get('total_vram_gb', 0):.0f}GB VRAM)")
                                         
@@ -1079,7 +1080,8 @@ def wait_for_job(headnode_url, job_id, branch=None):
                                         break
                                     count += 1
                                     if count <= 3:
-                                        diag_lines.append(f"      #{count} : Job [{q_job['repo'].split('/')[-1]}] by [{q_job['username']}] (requests {q_job['ram_required_gb']:.1f} GB)")
+                                        q_prio = q_job.get('scheduling_priority') or q_job.get('priority') or 'normal'
+                                        diag_lines.append(f"      #{count} : Job [{q_job['repo'].split('/')[-1]}] by [{q_job['username']}] [prio={q_prio}] (requests {q_job['ram_required_gb']:.1f} GB)")
                                 if len(queue) - 1 > count:
                                     diag_lines.append(f"      ... and {len(queue) - 1 - count} other job(s)")
                                     
