@@ -46,17 +46,23 @@ Open your terminal at the root of your local repository and run:
 
 Researchers can launch cluster workloads using two primary execution modes depending on task duration and workflow needs:
 
-### Mode 1: Interactive CLI Execution (`cluster-run`)
-The standard workflow for iterative development, prototyping, and rapid feedback:
+### Mode 1: Interactive CLI Execution (`cluster-run` & `cluster-run --resilient`)
+The standard workflow for iterative development, prototyping, and long-running monitored runs:
 
 ```bash
+# Standard mode (Ctrl+C or terminal close cancels the run and frees cluster resources)
 cluster-run
+
+# Resilient mode (job survives Ctrl+C, terminal close, or PC shutdown; resume from any PC without VPN)
+cluster-run --resilient
 ```
 
 *   **Shadow Commits**: Packages all modified and untracked files into a temporary shadow commit without touching your local branch or Git history.
-*   **Real-Time Log Streaming**: Streams stdout/stderr from worker containers directly to your terminal.
-*   **Graceful Interruption (`Ctrl+C`)**: Pressing `Ctrl+C` sends a clean cancellation request (`POST /api/jobs/{id}/stop`) to the Headnode, safely stopping remote containers and freeing allocated resources.
-*   **Automatic Result Synchronization**: Automatically pulls back updated metrics (`metrics:`), evaluation plots (`plots:`), and lock files directly into your workspace upon completion.
+*   **Real-Time Log Streaming (No VPN Required)**: Streams stdout/stderr from worker containers directly to your terminal over the multi-PC `ppng.io` live log tunnel (`log_stream_relay.py`).
+*   **Opt-In Resilience (`--resilient`)**:
+    *   **Default (no flag)**: Pressing `Ctrl+C` or closing your terminal cleanly stops the remote job and frees resources (ideal for quick tests and debugging).
+    *   **With `--resilient`**: Closing your terminal, pressing `Ctrl+C`, or shutting down your PC **detaches safely without stopping the cluster job** (supported in both GitOps and `--local` modes). You can resume live logs from **any PC (no VPN required)** with `cluster-run attach` (or `cluster-run resume`), and inspect or stop jobs interactively via `cluster-run jobs` or `cluster-run cancel`.
+*   **Automatic Result Synchronization**: Automatically pulls back updated metrics (`metrics:`), evaluation plots (`plots:`), and lock files directly into your workspace every 10 seconds and upon completion.
 
 ### Mode 2: Disconnected Background Execution via Git Tag
 Ideal for long-running training pipelines that take several hours or days:
@@ -94,18 +100,18 @@ Your local working tree and branch status remain **completely untouched** throug
 
 ## 4. Real-Time Log Streaming & Multi-Machine Multiplexing
 
-Cluster-CI streams logs from the executing container back to your terminal in real-time.
+Cluster-CI streams logs from the executing container back to your terminal in real-time, including across multiple PCs without VPN.
 
-*   **Primary channel**: Low-latency streaming via `ppng.io`.
-*   **Fallback**: If `ppng.io` is unreachable, the client polls the GitHub Actions API (`gh run view --log`) or Headnode `/job_logs/{job_id}`.
+*   **Primary live channel (GitOps / no VPN)**: Multi-PC live streaming over `ppng.io` powered by `src/runner/log_stream_relay.py` (control channel `cluster-ci-ctl-<sha>` negotiating dedicated per-client session streams `cluster-ci-log-<sha>-<sid>` with exact byte-offset heartbeats `♥ <offset>`, plus automatic backward-compatible fallback on `cluster-ci-log-<sha>`). GitHub Actions only exposes logs *after* a job finishes, so `gh run view --log` is used exclusively for archived completed runs (`cluster-run view <completed_id>`), never for live streaming.
+*   **Direct Headnode channel (`--local` / UNIL LAN)**: Queries `GET /job_logs/{job_id}?offset=` directly on the Headnode (strictly zero external upload or `ppng.io` traffic in `--local` mode).
 *   **Progress bars**: `tqdm` progress bars update in-place without generating log spam.
-*   **Multi-machine multiplexing (`[node@machine]`)**: Delivered in `feat/v3` (`format_multi_machine_log_line` in `src/cluster/cluster_run.py:1710` and `src/scheduler/submit_job.py:230`), logs emitted across concurrent nodes are dynamically tagged with `[<stage>@<worker>]`:
+*   **Multi-machine multiplexing (`[node@machine]`)**: Delivered in `feat/v3` (`format_multi_machine_log_line` in `src/cluster/cluster_run.py` and `src/scheduler/submit_job.py`), logs emitted across concurrent nodes are dynamically tagged with `[<stage>@<worker>]`:
     ```text
     [prepare_data@HEC45801] Loading raw features...
     [train_variant@HEC45803] Epoch 1/10 - loss: 0.421
     [evaluate@HEC45801] Test accuracy: 0.942
     ```
-*   **Resilient endpoint fallback**: Log polling requests query `GET /job_logs/{job_id}` in priority. If the route returns HTTP 404, the client automatically displays a warning and falls back to `GET /api/jobs/{job_id}/logs` (`src/cluster/cluster_run.py:1697`):
+*   **Resilient endpoint fallback**: Local/Headnode log polling requests query `GET /job_logs/{job_id}` in priority. If the route returns HTTP 404, the client automatically displays a warning and falls back to `GET /api/jobs/{job_id}/logs`:
     ```text
     ⚠️ Avertissement : Route /job_logs/<job_id> introuvable (HTTP 404), bascule de repli vers /api/jobs/<job_id>/logs.
     ```
@@ -117,27 +123,58 @@ Cluster-CI streams logs from the executing container back to your terminal in re
 The `cluster-run` CLI accepts the following arguments according to its command-line specification:
 
 ```text
-cluster-run [command] [run_id] [--job-id ID] [--branch BRANCH] [--local] [--priority {high,normal,low,extra_low}] [--skip-code-invalidation]
+cluster-run [command] [run_id] [--resilient] [--local] [--job-id ID] [--branch BRANCH] [--priority {high,normal,low,extra_low}] [--skip-code-invalidation]
 ```
 
 | Argument / Flag | Type / Values | Description |
 | :--- | :--- | :--- |
-| `command` | `queue`, `list`, `view`, `cancel`, `sync`, `attach` *(optional)* | Action to perform. If omitted, triggers a new execution run. |
-| `run_id` | `string` *(optional)* | Target GitHub Actions run ID or Headnode job ID (full UUID or short prefix) for `view`, `cancel`, or `attach`. |
+| `command` | `jobs`, `attach`, `resume`, `cancel`, `queue`, `list`, `view`, `sync` *(optional)* | Action to perform. If omitted, triggers a new execution run. |
+| `run_id` | `string` *(optional)* | Target GitHub Actions run ID or Headnode job ID (full UUID or short prefix) for `attach`/`resume`, `view`, or `cancel`. |
+| `--resilient` | flag | Opt-in resilient mode: keeps the cluster job running if `Ctrl+C` is pressed, the terminal closes, or the PC shuts down. Resume from any PC with `cluster-run attach` (no VPN required) and manage/cancel via `cluster-run jobs` or `cluster-run cancel`. Works in both GitOps and `--local` modes. |
 | `--job-id ID` | `string` *(optional)* | Explicit Headnode job ID (full UUID or prefix) for `cancel` or `attach`, working across any branch (`main`, `cluster-draft/*`, `--local`). |
-| `--branch BRANCH` | `string` *(optional)* | Branch override (e.g. `main`) when resolving a Headnode job in `cancel`. |
-| `--local` | flag | Submit local workspace directly on Headnode without pushing to GitHub or creating shadow commits. |
+| `--branch BRANCH` | `string` *(optional)* | Branch override (e.g. `main`) when resolving a job in `cancel`, `attach`, or `sync`. |
+| `--local` | flag | Submit local workspace directly on Headnode without pushing to GitHub or creating shadow commits (never uses GitHub or `ppng.io`). |
 | `--priority {high,normal,low,extra_low}` | `high`, `normal`, `low`, `extra_low` | Overrides the scheduling priority of the run (default: `normal`). Injects `[priority=<val>]` in the shadow commit. |
 | `--skip-code-invalidation`<br>*(alias `--skip-code`)* | flag | Realigns `dvc.lock` for code-only modifications without recomputing stages if data inputs are unchanged. |
 
-### `cluster-run` (Default Execution)
+### `cluster-run` & `cluster-run --resilient`
 Triggers a shadow run of your workspace via GitHub Actions.
 ```bash
+# Default: Ctrl+C / terminal close stops the run and frees cluster resources
 cluster-run
+
+# Resilient: job survives Ctrl+C, terminal close, and PC shutdown
+cluster-run --resilient
 ```
-*   Performs pre-flight checks, packages the shadow commit, and pushes to the cluster draft branch.
-*   Streams logs in real-time.
+*   Performs pre-flight checks, packages the shadow commit (`[resilient]` tag when `--resilient` is enabled), and pushes to the cluster draft branch.
+*   Streams logs in real-time over the multi-PC `ppng.io` tunnel (no VPN required).
 *   Automatically pulls back updated metrics and plots on completion.
+*   If an active `[resilient]` run by your user is already running for this repository, interactive `cluster-run` prompts you to attach (`[a]`, default), launch a new run (`[n]`), or cancel it (`[c]`) instead of silently overwriting it.
+
+### `cluster-run jobs` (Interactive Job Management Menu)
+Inspect active and recent jobs, attach to live logs, sync results, or cancel resilient jobs interactively — works both **without VPN** (GitOps) and **on UNIL LAN / `--local`** (`cluster-run --local jobs`).
+```bash
+cluster-run jobs
+cluster-run --local jobs
+```
+*   Displays a numbered table of active (`🟢 in_progress` / `🟡 queued`) and recent runs, tagging `[resilient]` runs clearly.
+*   Interactive menu actions: `[a N]` attach/resume live logs (`Ctrl+C` returns to the menu without stopping the job), `[k N]` kill/cancel with confirmation (works off VPN via `gh run cancel` → cluster-side `submit_job.py` graceful stop), `[s N]` sync metrics/plots, `[r]` refresh, `[q]` quit.
+*   In non-interactive terminals (scripts/agents), prints the formatted table and exits immediately.
+
+### `cluster-run attach` / `cluster-run resume`
+Re-attach to an active run from **the same PC or another PC (no VPN required)** to stream live logs and auto-sync results upon completion.
+```bash
+# Auto-detect the active run for this repository (no VPN required)
+cluster-run attach
+cluster-run resume
+
+# Attach to a specific GHA run ID (no VPN) or Headnode job ID (VPN / --local)
+cluster-run attach 46231141007
+cluster-run attach 82b9aa7b
+cluster-run --local attach
+```
+*   **Multi-PC Live Logs Without VPN**: Uses the `ppng.io` control channel (`cluster-ci-ctl-<sha>`) to spin up a dedicated live stream with accumulated log history + real-time tail (multiple PCs can even watch the same run simultaneously).
+*   **Safe Detach**: Pressing `Ctrl+C` inside `attach`/`resume` simply detaches the local terminal; it **never** stops or interrupts the job executing on the cluster.
 
 ### `cluster-run --priority {high,normal,low,extra_low}`
 Defines the queue priority level for the entire run.
@@ -157,14 +194,6 @@ cluster-run --skip-code-invalidation
 ```
 *   Pushes the `cluster-run-skip-code` Git tag and sets `SKIP_CODE_INVALIDATION=1`.
 *   Forces DVC to accept existing cached outputs without invalidating dependent stages.
-
-### `cluster-run attach <job_id>`
-Attaches to a running local job on the Headnode to stream real-time logs.
-```bash
-cluster-run attach <job_id>
-```
-*   Connects directly to the live output log stream of the specified active job.
-*   **Safe Detach**: Pressing `Ctrl+C` inside `attach` simply detaches the local terminal; it **never** stops or interrupts the job executing on the cluster.
 
 ### `cluster-run --local` (Direct Headnode Execution for Sensitive Data)
 Triggers a direct local run on the Headnode without pushing to GitHub or creating shadow commits.
@@ -216,15 +245,16 @@ cluster-run sync
 *   Fetches the latest metrics, plots, and `dvc.lock` from the remote branch and applies them to your local directory.
 *   Useful if log streaming was interrupted or if you want to pull results from an older run.
 
-### Graceful Interruption (`Ctrl+C`)
-When running `cluster-run` (or `cluster-run --local`), pressing `Ctrl+C` sends an interrupt signal (`SIGINT`). The client traps this signal, immediately calls `POST /api/jobs/{id}/stop` on the Headnode to stop all assigned workers and running containers cleanly, clears the local run state, and exits with code `130`.
+### Graceful Interruption (`Ctrl+C`) vs. Resilient Detach (`--resilient`)
+*   **Default (`cluster-run` / `cluster-run --local`)**: Pressing `Ctrl+C` sends an interrupt signal (`SIGINT`). The client immediately stops the remote job (`POST /api/jobs/{id}/stop` and/or `gh run cancel`), syncs any partial results, clears `.cluster-ci-run.json`, and exits with code `130`.
+*   **Resilient (`cluster-run --resilient` / `cluster-run --local --resilient`)**: Pressing `Ctrl+C`, closing the terminal, or shutting down your PC **detaches cleanly (exit code `0`) without cancelling the cluster job**. Use `cluster-run attach` from any PC to resume live logs, or `cluster-run jobs` / `cluster-run cancel` to stop it manually.
 
 ---
 
 ## 6. Safety Features
 
 ### Orphaned Run Recovery
-If your terminal crashes or you force-kill `cluster-run`, the active job continues on the cluster. The next time you run any `cluster-run` command, the CLI detects the orphaned run and automatically sends a termination request, freeing cluster resources.
+If your terminal crashes or you force-kill a **standard** (non-resilient) `cluster-run`, the next time you run `cluster-run`, the CLI detects the dead PID in `.cluster-ci-run.json` and automatically sends a termination request, freeing cluster resources. Runs launched with **`--resilient`** are explicitly exempt from orphan cancellation: if a resilient run finishes while your PC is offline, the next `cluster-run` automatically syncs its completed results and cleans up the state file.
 
 ### Line-Ending Protection
 When sharing code between Windows and Linux, line-ending differences can corrupt binary files (models, images). The `cluster-run` CLI automatically configures `.gitattributes` to prevent this:

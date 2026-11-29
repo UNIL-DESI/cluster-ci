@@ -23,6 +23,7 @@ import tarfile
 import hashlib
 import zipfile
 import shutil
+import uuid
 from typing import List
 
 try:
@@ -193,7 +194,7 @@ except ImportError:
             print("=" * 60)
 
 
-# Global variables for cleanup
+# Global variables for cleanup and resilient detach handling
 RUN_ID = None
 BRANCH = None
 COMMIT_SHA = None
@@ -202,6 +203,13 @@ REPO_FULL_NAME = "UNIL-DESI/cluster-ci"
 STATE_FILE = ".cluster-ci-run.json"
 _CLEANUP_DONE = False
 RUN_IS_LOCAL = None  # Selected in memory before any fallible submission work.
+RUN_RESILIENT = False
+DETACH_ON_INTERRUPT = False
+_DETACHED = False
+_RETURN_TO_MENU_ON_INTERRUPT = False
+_ACTIVE_STREAM_PROC = None
+PPNG_BASE_URL = os.environ.get("CLUSTER_CI_PPNG_URL", "https://ppng.io").rstrip("/")
+HEARTBEAT_RE = re.compile(r"^♥(?:\s+(\d+))?$")
 
 # Global variables and regex for tqdm and stream log optimizations
 _LAST_WAS_TQDM = False
@@ -364,14 +372,14 @@ def discover_cluster_token():
     return token
 
 
-def _fetch_scheduler_status(headnode_url, cluster_token=None):
+def _fetch_scheduler_status(headnode_url, cluster_token=None, timeout=10):
     """Fetch GET /scheduler_status JSON from headnode."""
     if not headnode_url:
         return None
     req = urllib.request.Request(f"{headnode_url.rstrip('/')}/scheduler_status")
     if cluster_token:
         req.add_header("Authorization", f"Bearer {cluster_token}")
-    with cluster_urlopen(req, timeout=10) as resp:
+    with cluster_urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -407,13 +415,13 @@ def resolve_headnode_job_id(headnode_url, query_id, cluster_token=None):
     return query_id
 
 
-def find_job_id_from_headnode(headnode_url, repo, branch=None, username=None, cluster_token=None):
+def find_job_id_from_headnode(headnode_url, repo, branch=None, username=None, cluster_token=None, timeout=10):
     """Query the headnode to find an active/pending job_id for a repo (exact branch, or fallback by user)."""
     if not headnode_url:
         return None
     # 1. Check /scheduler_status first (covers pending queue & running workers across all branches including main)
     try:
-        status_data = _fetch_scheduler_status(headnode_url, cluster_token=cluster_token) or {}
+        status_data = _fetch_scheduler_status(headnode_url, cluster_token=cluster_token, timeout=timeout) or {}
         all_active = list(status_data.get("queue", []) or [])
         for w in status_data.get("workers", []) or []:
             if isinstance(w.get("active_job"), dict):
@@ -426,6 +434,9 @@ def find_job_id_from_headnode(headnode_url, repo, branch=None, username=None, cl
             for item in all_active:
                 if item.get("repo") == repo and item.get("username") == username:
                     return item.get("job_id")
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+        # Headnode unreachable (e.g. off VPN) — do not waste another timeout on the fallback route.
+        return None
     except Exception:
         pass
     # 2. Fallback to project runs endpoint
@@ -434,7 +445,7 @@ def find_job_id_from_headnode(headnode_url, repo, branch=None, username=None, cl
         req = urllib.request.Request(url)
         if cluster_token:
             req.add_header("Authorization", f"Bearer {cluster_token}")
-        with cluster_urlopen(req, timeout=5) as resp:
+        with cluster_urlopen(req, timeout=min(5, timeout)) as resp:
             runs = json.loads(resp.read().decode())
             if branch:
                 for run in runs:
@@ -647,20 +658,63 @@ def get_repo_full_name():
         pass
     return REPO_FULL_NAME
 
-def save_run_state(run_id, branch, commit_sha, job_id=None, headnode_url=None, is_local=False):
-    """Persist active run info to a state file for orphan detection."""
+def read_run_state():
+    """Read persisted local run state file if present and valid."""
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+def save_run_state(
+    run_id,
+    branch,
+    commit_sha,
+    job_id=None,
+    headnode_url=None,
+    is_local=False,
+    resilient=False,
+    repo=None,
+):
+    """Persist active run info to a state file for orphan detection and resilient resume."""
     try:
         state = {
-            "run_id": run_id, "branch": branch, "commit_sha": commit_sha,
-            "pid": os.getpid(), "job_id": job_id, "headnode_url": headnode_url,
+            "run_id": run_id,
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "pid": os.getpid(),
+            "job_id": job_id,
+            "headnode_url": headnode_url,
             "cluster_token": os.environ.get("CLUSTER_TOKEN"),
             "is_local": is_local,
+            "resilient": bool(resilient),
+            "detached": False,
+            "repo": repo or REPO_FULL_NAME,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f)
         os.chmod(STATE_FILE, 0o600)
     except Exception as e:
         print(f"⚠️  Could not save run state: {e}", file=sys.stderr)
+
+def mark_run_state_detached():
+    """Mark persisted resilient run state as intentionally detached (job stays running)."""
+    state = read_run_state()
+    if not state:
+        return
+    try:
+        state["detached"] = True
+        state["pid"] = None
+        state["resilient"] = True
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.chmod(STATE_FILE, 0o600)
+    except Exception:
+        pass
 
 def clear_run_state():
     """Remove the state file after successful cleanup."""
@@ -682,7 +736,32 @@ def update_run_state_job_id(job_id):
     except Exception:
         pass
 
-def _headnode_stop_job(job_id, headnode_url, cluster_token):
+def _terminate_active_stream_proc():
+    """Terminate any active local curl log-stream process cleanly."""
+    global _ACTIVE_STREAM_PROC
+    proc = _ACTIVE_STREAM_PROC
+    _ACTIVE_STREAM_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+def _print_detached_banner(run_id=None, job_id=None, is_local=False):
+    """Print ergonomic resume and manual cancellation commands after a resilient detach."""
+    print("\n🔌 Detached from run — the job continues running on the cluster.")
+    if is_local:
+        jid_short = str(job_id)[:12] if job_id else ""
+        print(f"   Resume live logs : cluster-run --local attach{(' ' + jid_short) if jid_short else ''}")
+        print("   Manage / stop    : cluster-run --local jobs")
+        print(f"   Cancel now       : cluster-run --local cancel{(' ' + jid_short) if jid_short else ''}")
+    else:
+        rid_str = str(run_id) if run_id else ""
+        print(f"   Resume live logs (any PC, no VPN) : cluster-run attach{(' ' + rid_str) if rid_str else ''}")
+        print("   Manage / stop jobs interactively  : cluster-run jobs")
+        print(f"   Cancel immediately (no VPN)       : cluster-run cancel{(' ' + rid_str) if rid_str else ''}")
+
+def _headnode_stop_job(job_id, headnode_url, cluster_token, timeout=10, quiet_unreachable=False):
     """Contact the headnode to stop a job (kills Docker containers, releases RAM). Returns True on success."""
     if not job_id or not headnode_url:
         return False
@@ -693,7 +772,7 @@ def _headnode_stop_job(job_id, headnode_url, cluster_token):
         req.add_header("Content-Type", "application/json")
         if cluster_token:
             req.add_header("Authorization", f"Bearer {cluster_token}")
-        with cluster_urlopen(req, timeout=10) as resp:
+        with cluster_urlopen(req, timeout=timeout) as resp:
             result = json.loads(resp.read().decode())
             print(f"   Headnode: {result.get('message', 'Job stopped')}")
             return True
@@ -706,7 +785,8 @@ def _headnode_stop_job(job_id, headnode_url, cluster_token):
             print("   💡 Hint: configure CLUSTER_TOKEN in env, .env, or ~/.cluster-ci/.env.", file=sys.stderr)
         return False
     except Exception as e:
-        print(f"   ❌ Could not reach headnode: {e}", file=sys.stderr)
+        if not quiet_unreachable:
+            print(f"   ❌ Could not reach headnode: {e}", file=sys.stderr)
         return False
 
 def cancel_and_cleanup_run(run_id, branch, commit_sha=None, job_id=None, headnode_url=None, cluster_token=None, is_local=False):
@@ -720,7 +800,7 @@ def cancel_and_cleanup_run(run_id, branch, commit_sha=None, job_id=None, headnod
     # 0. Stop job on headnode FIRST (kills Docker containers, releases worker RAM)
     if job_id and headnode_url:
         print("🔌 Stopping job on cluster headnode...")
-        _headnode_stop_job(job_id, headnode_url, cluster_token)
+        _headnode_stop_job(job_id, headnode_url, cluster_token, timeout=10 if is_local else 2, quiet_unreachable=not is_local)
 
     # 1. Sync partial results before anything else
     try:
@@ -769,9 +849,12 @@ def _state_is_local(state, branch):
 
 
 def cleanup():
-    """Cleanup handler: sync results, cancel run, delete branch."""
+    """Cleanup handler: sync results, cancel run (skipped when detached in resilient mode)."""
     global _CLEANUP_DONE
     if _CLEANUP_DONE:
+        return
+    if _DETACHED or (RUN_RESILIENT and USER_INTERRUPTED):
+        _CLEANUP_DONE = True
         return
     _CLEANUP_DONE = True
     if BRANCH:
@@ -800,7 +883,12 @@ def cleanup():
         )
 
 def recover_orphaned_run():
-    """Detect and clean up a run left behind by a force-killed process."""
+    """Detect and clean up a non-resilient run left behind by a force-killed process.
+
+    Resilient runs (--resilient) are NEVER auto-cancelled on local disconnect/reboot:
+    if a resilient run already completed while offline, its results are synced and its
+    state file is cleared; if still active, it is preserved untouched.
+    """
     if not os.path.exists(STATE_FILE):
         return
     try:
@@ -810,6 +898,51 @@ def recover_orphaned_run():
         orphan_branch = state.get("branch")
         orphan_sha = state.get("commit_sha")
         orphan_pid = state.get("pid")
+        orphan_job_id = state.get("job_id")
+        orphan_headnode_url = state.get("headnode_url")
+        orphan_cluster_token = state.get("cluster_token")
+        orphan_is_local = _state_is_local(state, orphan_branch)
+        is_resilient = bool(state.get("resilient"))
+
+        if is_resilient:
+            # Never auto-cancel resilient runs! Only sync & clear state if already finished.
+            finished = False
+            if orphan_is_local:
+                if orphan_job_id and orphan_headnode_url:
+                    try:
+                        req = urllib.request.Request(f"{orphan_headnode_url.rstrip('/')}/job_status/{orphan_job_id}")
+                        if orphan_cluster_token:
+                            req.add_header("Authorization", f"Bearer {orphan_cluster_token}")
+                        with cluster_urlopen(req, timeout=3) as resp:
+                            jdata = json.loads(resp.read().decode("utf-8"))
+                            if jdata.get("status") in ("completed", "failed"):
+                                finished = True
+                    except urllib.error.HTTPError as e:
+                        if e.code == 404:
+                            finished = True
+                    except Exception:
+                        pass
+                if finished:
+                    print(f"📥 Previous resilient local run ({str(orphan_job_id)[:12]}) already completed; syncing results...")
+                    fetch_local_results(orphan_job_id, orphan_headnode_url, orphan_cluster_token)
+                    clear_run_state()
+            elif orphan_run_id:
+                try:
+                    res = subprocess.run(
+                        ["gh", "run", "view", str(orphan_run_id), "--json", "status,conclusion"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                    )
+                    if res.returncode == 0:
+                        info = json.loads(res.stdout)
+                        if info.get("status") == "completed":
+                            finished = True
+                except Exception:
+                    pass
+                if finished:
+                    print(f"📥 Previous resilient run ({orphan_run_id}) already completed; syncing results...")
+                    fetch_cluster_results(orphan_branch, orphan_sha, silent_if_no_changes=True)
+                    clear_run_state()
+            return
 
         # Check if the process that wrote this state is still alive
         if orphan_pid:
@@ -835,14 +968,9 @@ def recover_orphaned_run():
                 except (OSError, ProcessLookupError, Exception):
                     pass  # Process is dead — this IS an orphan
 
-
         print(f"\n⚠️  Detected orphaned run from a previous force-killed session.")
         print(f"   Run ID: {orphan_run_id} | Branch: {orphan_branch}")
         print(f"   Cleaning up automatically...")
-        orphan_job_id = state.get("job_id")
-        orphan_headnode_url = state.get("headnode_url")
-        orphan_cluster_token = state.get("cluster_token")
-        orphan_is_local = _state_is_local(state, orphan_branch)
         cancel_and_cleanup_run(
             orphan_run_id, orphan_branch, orphan_sha,
             job_id=orphan_job_id, headnode_url=orphan_headnode_url,
@@ -884,9 +1012,27 @@ def check_and_redirect_cwd():
         sys.exit(1)
 
 def _signal_handler(signum, frame):
-    """Handle SIGTERM/SIGINT to ensure cleanup runs on termination."""
-    global USER_INTERRUPTED
+    """Handle SIGTERM/SIGINT/SIGBREAK: detach safely in resilient/attach mode, or cancel in default mode."""
+    global USER_INTERRUPTED, _DETACHED, _CLEANUP_DONE
+    if _RETURN_TO_MENU_ON_INTERRUPT and signum == signal.SIGINT:
+        _terminate_active_stream_proc()
+        raise KeyboardInterrupt()
+    if DETACH_ON_INTERRUPT:
+        _DETACHED = True
+        _CLEANUP_DONE = True
+        _terminate_active_stream_proc()
+        close_log_redirection()
+        state = read_run_state() or {}
+        if RUN_RESILIENT:
+            mark_run_state_detached()
+        _print_detached_banner(
+            run_id=RUN_ID or state.get("run_id"),
+            job_id=state.get("job_id"),
+            is_local=bool(RUN_IS_LOCAL if RUN_IS_LOCAL is not None else state.get("is_local")),
+        )
+        sys.exit(0)
     USER_INTERRUPTED = True
+    _terminate_active_stream_proc()
     print(f"\n🛑 Received signal {signum}, cleaning up...")
     cleanup()
     sys.exit(128 + signum)
@@ -899,93 +1045,54 @@ def check_curl():
     except (subprocess.CalledProcessError, FileNotFoundError, Exception):
         return False
 
-def display_clean_queue_status(run_id):
-    """Fetches GHA logs, parses them to find the latest queue/scheduler status block,
-    clears the terminal screen, and prints a clean, non-duplicated view.
+def _request_ppng_session(commit_sha, offset=0, timeout=8.0, stop_event=None):
+    """Request a dedicated multi-PC ppng.io log stream session from log_stream_relay.py.
+
+    Returns the dedicated stream URL on success, or None if the runner does not yet
+    expose the v2 control channel (allowing clean fallback to the legacy channel).
     """
-    try:
-        # Run gh run view --log and capture the output
-        res = subprocess.run(["gh", "run", "view", str(run_id), "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if res.returncode != 0:
-            return False
+    ctl_url = f"{PPNG_BASE_URL}/cluster-ci-ctl-{commit_sha}"
+    sid = uuid.uuid4().hex[:12]
+    payload = json.dumps({"session": sid, "offset": max(0, int(offset))}).encode("utf-8")
 
-        lines = res.stdout.splitlines()
-        log_lines = []
-        for line in lines:
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                content = parts[2]
-                # Clean GHA noise
-                content = content.replace("\ufeff", "")
-                content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
-                content = content.replace("##[group]", "▶️  ").replace("##[endgroup]", "")
-                log_lines.append(content.rstrip())
-            elif len(parts) == 1:
-                # Sometimes logs don't have tabs if they are already formatted or from fallback
-                content = parts[0]
-                content = content.replace("\ufeff", "")
-                content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
-                log_lines.append(content.rstrip())
+    for attempt in range(2):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        try:
+            req = urllib.request.Request(
+                ctl_url,
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                _ = resp.read()
+                if getattr(resp, "status", 200) == 200:
+                    return f"{PPNG_BASE_URL}/cluster-ci-log-{commit_sha}-{sid}"
+        except urllib.error.HTTPError as e:
+            # HTTP 400 on ppng.io means another PC posted to ctl at the exact same instant; retry briefly.
+            if e.code == 400 and attempt == 0:
+                time.sleep(0.4)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
 
-        # Find the latest queue block
-        # A queue block is delimited by lines with '════' or '═══' (at least 20 '=' or '═')
-        # Let's extract the last occurrence of such a block
-        queue_start_idx = -1
-        queue_end_idx = -1
-        
-        # Let's scan from the end to find the last queue block
-        for i in range(len(log_lines) - 1, -1, -1):
-            line = log_lines[i]
-            if "⏳ FILE D'ATTENTE CLUSTER-CI" in line:
-                queue_start_idx = i
-                # Look for the preceding boundary or just use i-1
-                if i > 0 and ("═" in log_lines[i-1] or "===" in log_lines[i-1]):
-                    queue_start_idx = i - 1
-                break
+def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_interrupt=False):
+    """Monitor a GHA-delegated run and stream live logs via the ppng.io tunnel (no VPN required).
 
-        if queue_start_idx != -1:
-            # Look for the end of this block
-            for j in range(queue_start_idx + 1, len(log_lines)):
-                if "═" in log_lines[j] and len(log_lines[j].strip()) >= 20:
-                    queue_end_idx = j
-                    break
-            if queue_end_idx == -1:
-                queue_end_idx = len(log_lines) - 1
-
-        # Clear screen properly on Windows and Linux/macOS
-        os.system('cls' if os.name == 'nt' else 'clear')
-
-        print("═"*80)
-        print(f"  🖥️  CLUSTER-CI DYNAMIC QUEUE MONITOR (Run ID: {run_id})")
-        print(f"  Last updated: {time.strftime('%H:%M:%S')} (Auto-refreshes every 15s)")
-        print("═"*80)
-
-        if queue_start_idx != -1:
-            # Print the extracted block
-            for idx in range(queue_start_idx, queue_end_idx + 1):
-                print(log_lines[idx])
-        else:
-            # If no queue block found, print the last 20 lines of log to show startup
-            print("⏳ Initializing environment on the cluster... (no queue data yet)")
-            print("\n--- Recent Logs ---")
-            start_idx = max(0, len(log_lines) - 20)
-            for idx in range(start_idx, len(log_lines)):
-                print(log_lines[idx])
-            print("-------------------")
-        
-        print("═"*80)
-        print("💡 TIP: Press Ctrl+C to cancel the job and clean up the remote branch.")
-        return True
-    except Exception:
-        # Fallback to simple print if something goes wrong
-        return False
-
-def stream_logs(run_id, commit_sha, branch=None):
-    """Monitor GHA run and capture live log stream via piping or fallback API."""
+    GitHub Actions only publishes logs after job completion, so live monitoring uses
+    the secondary ppng.io relay exclusively:
+    - Tries the v2 multi-PC control channel (`cluster-ci-ctl-<sha>`) first for instant
+      multi-PC attach and exact byte-offset reconnection (`♥ <offset>`).
+    - Falls back cleanly to the legacy channel (`cluster-ci-log-<sha>`) if connecting
+      to an older runner or while GHA is still provisioning.
+    """
+    global _ACTIVE_STREAM_PROC
     init_log_redirection()
     has_curl = check_curl()
-    last_gha_poll_time = 0
-    
+
     # Resolve branch name
     if not branch:
         branch = BRANCH
@@ -996,30 +1103,13 @@ def stream_logs(run_id, commit_sha, branch=None):
         except Exception:
             branch = "main"
 
-    # For 'view' mode or resuming, it's good to show what happened before
-    print(f"📦 Fetching latest logs from GitHub Actions (Run ID: {run_id})...")
-    try:
-        log_res = subprocess.run(["gh", "run", "view", str(run_id), "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if log_res.returncode == 0:
-            lines = log_res.stdout.splitlines()
-            # Show last 20 lines of previous logs to give context
-            for line in lines[-20:]:
-                parts = line.split("\t")
-                content = parts[2] if len(parts) >= 3 else line
-                content = content.replace("\ufeff", "")
-                content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
-                content = content.replace("##[group]", "▶️  ").replace("##[endgroup]", "")
-                if content.strip():
-                    print_line(f"[context] {content}")
-    except Exception:
-        pass
-
+    stop_connecting = threading.Event()
     try:
         q = queue.Queue()
-        proc = None
         current_proc = [None]
         stream_active = [False]
-        MAX_STREAM_RECONNECT_ATTEMPTS = 15
+        connecting = [False]
+        MAX_STREAM_RECONNECT_ATTEMPTS = 50
         reconnect_attempts = 0
         last_reconnect_time = 0.0
         reconnect_failed_reported = False
@@ -1027,18 +1117,28 @@ def stream_logs(run_id, commit_sha, branch=None):
         recent_lines_max = 2000
         in_reconnect_sync = False
         received_data = False
+        server_byte_offset = 0
+        last_activity_time = time.time()
+        last_wait_status = None
+        headnode_unreachable_until = 0.0
+        cached_headnode_url = discover_headnode_url()
 
-        def start_stream_proc():
-            nonlocal proc
-            if not (has_curl and commit_sha):
-                return None
+        def _spawn_curl_reader(stream_url):
+            global _ACTIVE_STREAM_PROC
+            if stop_connecting.is_set():
+                stream_active[0] = False
+                return
             try:
                 p = subprocess.Popen(
-                    ["curl", "-s", "-N", "--keepalive-time", "10", f"https://ppng.io/cluster-ci-log-{commit_sha}"],
-                    stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1
+                    ["curl", "-s", "-N", "--keepalive-time", "10", stream_url],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
                 )
                 current_proc[0] = p
-                proc = p
+                _ACTIVE_STREAM_PROC = p
                 stream_active[0] = True
 
                 def log_reader_thread():
@@ -1060,17 +1160,35 @@ def stream_logs(run_id, commit_sha, branch=None):
 
                 reader_thread = threading.Thread(target=log_reader_thread, daemon=True)
                 reader_thread.start()
-                return p
             except Exception:
                 stream_active[0] = False
-                return None
+
+        def start_stream_proc(offset=0):
+            if not (has_curl and commit_sha) or connecting[0]:
+                return
+            connecting[0] = True
+
+            def _connect_worker():
+                try:
+                    # Prefer the v2 multi-PC control channel (instant resume, exact byte offset, no zombie lock).
+                    session_url = _request_ppng_session(
+                        commit_sha, offset=offset, timeout=8.0, stop_event=stop_connecting
+                    )
+                    if stop_connecting.is_set():
+                        return
+                    target_url = session_url or f"{PPNG_BASE_URL}/cluster-ci-log-{commit_sha}"
+                    _spawn_curl_reader(target_url)
+                finally:
+                    connecting[0] = False
+
+            threading.Thread(target=_connect_worker, daemon=True).start()
 
         if has_curl and commit_sha:
-            start_stream_proc()
+            start_stream_proc(offset=0)
 
         last_sync_time = time.time()
         last_synced_sha = commit_sha
-        last_gha_poll_time = 0
+        last_gha_poll_time = 0.0
         last_nodes_summary = None
 
         while True:
@@ -1086,27 +1204,36 @@ def stream_logs(run_id, commit_sha, branch=None):
                 line_stripped = line.rstrip('\r\n')
                 if "has been established already" in line_stripped:
                     continue
-                
-                # Heartbeat filtering: server sends ♥ every 10s to keep channel alive.
-                # Update the poll timer (proof of life) but don't display or log.
-                if line_stripped.strip() == "♥":
-                    last_gha_poll_time = time.time()
+
+                # Heartbeat filtering: server sends `♥` (legacy) or `♥ <byte_offset>` (v2) every 10s.
+                hb_match = HEARTBEAT_RE.match(line_stripped.strip())
+                if hb_match:
+                    if hb_match.group(1) is not None:
+                        server_byte_offset = max(server_byte_offset, int(hb_match.group(1)))
+                    now = time.time()
+                    last_activity_time = now
+                    last_gha_poll_time = now
+                    reconnect_attempts = 0
+                    reconnect_failed_reported = False
+                    if not received_data:
+                        print("\n🟢 Live stream connected.")
+                        received_data = True
                     continue
+
+                now = time.time()
+                last_activity_time = now
 
                 if not received_data:
                     print("\n🟢 Live stream connected.")
                     received_data = True
 
-                # Deduplication logic upon reconnection (Issue #111)
+                # Deduplication logic upon reconnection (covers overlap since last offset heartbeat)
                 if in_reconnect_sync and line_stripped:
-                    # Check recent tail of displayed lines
                     recent_tail = recent_lines_history[-300:] if len(recent_lines_history) > 300 else recent_lines_history
                     if line_stripped in recent_tail:
-                        # Skip replayed line
-                        last_gha_poll_time = time.time()
+                        last_gha_poll_time = now
                         continue
                     else:
-                        # Fresh new line received: reconnection catch-up complete
                         in_reconnect_sync = False
                         if reconnect_attempts > 0:
                             print("\n✅ [Stream] Reconnected to live log stream.", file=sys.stderr, flush=True)
@@ -1118,7 +1245,7 @@ def stream_logs(run_id, commit_sha, branch=None):
                     recent_lines_history.pop(0)
 
                 print_line(line_stripped, force=True)
-                
+
                 # Immediate sync trigger: when DVC-Git-Helper pushes metrics/plots on the cluster,
                 # pull them locally right away so the user sees files appear in real-time.
                 if "[DVC-Git-Helper] All changes pushed successfully" in line_stripped:
@@ -1134,27 +1261,46 @@ def stream_logs(run_id, commit_sha, branch=None):
                         extracted_job_id = m.group(1)
                         update_run_state_job_id(extracted_job_id)
 
-                last_gha_poll_time = time.time()
+                last_gha_poll_time = now
             except queue.Empty:
-                if time.time() - last_gha_poll_time > 5:
-                    gha_completed = False
-                    
-                    # Scheduler health check to detect unexpected backend failures (OOM, SIGKILL)
-                    headnode_url = discover_headnode_url()
-                    job_id = None
+                now = time.time()
+
+                # 60s silent-socket watchdog (only after stream connected): catches silent Wi-Fi drops / laptop sleep-wake.
+                if (
+                    received_data
+                    and not connecting[0]
+                    and current_proc[0] is not None
+                    and current_proc[0].poll() is None
+                    and (now - last_activity_time > 60.0)
+                ):
+                    print(
+                        "\n⚠️  [Stream] No log or heartbeat received for 60s; reconnecting live tunnel...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     try:
-                        if os.path.exists(STATE_FILE):
-                            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                                state = json.load(f)
-                                job_id = state.get("job_id")
+                        current_proc[0].terminate()
                     except Exception:
                         pass
-                        
-                    if headnode_url and job_id:
+                    stream_active[0] = False
+                    last_activity_time = now
+                    last_gha_poll_time = 0.0  # Trigger immediate status + reconnect check below
+
+                if now - last_gha_poll_time > 5:
+                    gha_completed = False
+                    gha_status_label = None
+
+                    # Optional Headnode health check (fast 2s timeout + 120s backoff when off VPN)
+                    job_id = None
+                    st = read_run_state()
+                    if st and (not run_id or str(st.get("run_id")) == str(run_id)):
+                        job_id = st.get("job_id")
+
+                    if cached_headnode_url and job_id and now >= headnode_unreachable_until:
                         try:
-                            url = f"{headnode_url}/job_status/{job_id}"
+                            url = f"{cached_headnode_url}/job_status/{job_id}"
                             req = urllib.request.Request(url)
-                            with cluster_urlopen(req, timeout=5) as resp:
+                            with cluster_urlopen(req, timeout=2) as resp:
                                 job_data = json.loads(resp.read().decode())
                                 status_val = job_data.get("status")
                                 job_active = status_val in ("running", "assigned", "pending")
@@ -1176,13 +1322,12 @@ def stream_logs(run_id, commit_sha, branch=None):
                                         try:
                                             line = q.get(timeout=0.2)
                                             line_stripped = line.rstrip('\r\n')
-                                            if line_stripped and "has been established already" not in line_stripped:
+                                            if line_stripped and "has been established already" not in line_stripped and not HEARTBEAT_RE.match(line_stripped.strip()):
                                                 print_line(line_stripped, force=True)
                                         except queue.Empty:
                                             break
-                                    if proc:
-                                        try: proc.terminate()
-                                        except: pass
+                                    stop_connecting.set()
+                                    _terminate_active_stream_proc()
 
                                     print_final_dag_summary(nodes_data, job_id)
                                     exit_code = job_data.get("exit_code")
@@ -1192,7 +1337,6 @@ def stream_logs(run_id, commit_sha, branch=None):
                                         print_log_summary()
                                         return 0
                                     else:
-                                        # Use the real exit code if available, otherwise fallback to 1
                                         ret_code = exit_code if (exit_code is not None and str(exit_code).lstrip("-").isdigit()) else 1
                                         job_error = job_data.get("error_message") or job_data.get("error")
                                         has_node_failure = False
@@ -1237,38 +1381,41 @@ def stream_logs(run_id, commit_sha, branch=None):
                                 if not job_active and not job_finished_normally:
                                     print("\n❌ [INFRASTRUCTURE ERROR] Job stopped abruptly on headnode scheduler (OOM-killer or SIGKILL).")
                                     print("🔌 Closing local cluster-run command and releasing terminal.")
-                                    if proc:
-                                        try: proc.terminate()
-                                        except: pass
+                                    stop_connecting.set()
+                                    _terminate_active_stream_proc()
                                     close_log_redirection()
                                     print_log_summary()
                                     return 1
+                        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                            headnode_unreachable_until = time.time() + 120.0
                         except Exception:
                             pass
 
-                    # GHA status check
+                    # GHA status check (works everywhere without VPN)
                     try:
-                        res = subprocess.run(["gh", "run", "view", str(run_id), "--json", "status,conclusion,url"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
+                        res = subprocess.run(
+                            ["gh", "run", "view", str(run_id), "--json", "status,conclusion,url"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                        )
                         if res.returncode == 0:
                             info = json.loads(res.stdout)
                             status = info.get("status")
                             conclusion = info.get("conclusion")
                             url = info.get("url", "URL non disponible")
+                            gha_status_label = status
                             if status == "completed" or conclusion:
                                 gha_completed = True
-                                # Drain remaining logs from the ppng.io pipe before quitting.
                                 drain_deadline = time.time() + 5
                                 while time.time() < drain_deadline:
                                     try:
                                         line = q.get(timeout=0.2)
                                         line_stripped = line.rstrip('\r\n')
-                                        if line_stripped and "has been established already" not in line_stripped:
+                                        if line_stripped and "has been established already" not in line_stripped and not HEARTBEAT_RE.match(line_stripped.strip()):
                                             print_line(line_stripped, force=True)
                                     except queue.Empty:
                                         break
-                                if proc:
-                                    try: proc.terminate()
-                                    except: pass
+                                stop_connecting.set()
+                                _terminate_active_stream_proc()
                                 if conclusion == "success":
                                     print("\n✅ Cluster-CI run completed successfully!")
                                     close_log_redirection()
@@ -1292,12 +1439,13 @@ def stream_logs(run_id, commit_sha, branch=None):
                         pass
 
                     if not received_data:
-                        if not display_clean_queue_status(run_id):
-                            print("\n⏳ Waiting for GitHub Actions runner allocation...")
-                    
-                    # Resilient reconnect (Chantier 17 - Issue #111)
-                    # If job is still active on cluster/GHA but curl stream process died, reconnect!
-                    if has_curl and commit_sha and not gha_completed:
+                        status_msg = f"⏳ Waiting for live log tunnel (Run {run_id}, GHA status: {gha_status_label or 'pending'})..."
+                        if status_msg != last_wait_status:
+                            print(status_msg, flush=True)
+                            last_wait_status = status_msg
+
+                    # Resilient reconnect: if job is still active on GHA and stream died, reconnect via v2 control channel!
+                    if has_curl and commit_sha and not gha_completed and not connecting[0]:
                         proc_dead = current_proc[0] is None or current_proc[0].poll() is not None or not stream_active[0]
                         if proc_dead:
                             if reconnect_attempts >= MAX_STREAM_RECONNECT_ATTEMPTS:
@@ -1305,34 +1453,37 @@ def stream_logs(run_id, commit_sha, branch=None):
                                     reconnect_failed_reported = True
                                     print(
                                         f"\n❌ [STREAM DISCONNECTED] Log stream disconnected after {MAX_STREAM_RECONNECT_ATTEMPTS} failed reconnect attempts.\n"
-                                        f"   The remote job continues executing on the cluster/GHA runner, but live terminal streaming has ended.\n"
-                                        f"   Full logs and artifacts will be fetched automatically upon job completion.",
+                                        f"   The remote job continues executing on the cluster, and you can re-attach anytime with 'cluster-run attach {run_id}'.",
                                         file=sys.stderr,
                                         flush=True,
                                     )
                             else:
-                                now = time.time()
+                                now_r = time.time()
                                 backoff = min(10.0, 1.0 * (1.5 ** min(reconnect_attempts, 6)))
-                                if now - last_reconnect_time >= backoff:
+                                if now_r - last_reconnect_time >= backoff:
                                     reconnect_attempts += 1
-                                    last_reconnect_time = now
-                                    in_reconnect_sync = True
-                                    print(
-                                        f"\n🔄 [Stream] Attempting log stream reconnection ({reconnect_attempts}/{MAX_STREAM_RECONNECT_ATTEMPTS})...",
-                                        file=sys.stderr,
-                                        flush=True,
-                                    )
-                                    start_stream_proc()
+                                    last_reconnect_time = now_r
+                                    if received_data:
+                                        in_reconnect_sync = True
+                                        print(
+                                            f"\n🔄 [Stream] Reconnecting live log tunnel ({reconnect_attempts}/{MAX_STREAM_RECONNECT_ATTEMPTS}, offset={server_byte_offset})...",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                    start_stream_proc(offset=server_byte_offset)
 
                     last_gha_poll_time = time.time()
 
     except KeyboardInterrupt:
-        if 'proc' in locals() and proc:
-            try: proc.terminate()
-            except: pass
+        stop_connecting.set()
+        _terminate_active_stream_proc()
         close_log_redirection()
-        print_log_summary()
+        if not detach_on_interrupt and not resilient:
+            print_log_summary()
         raise
+    finally:
+        stop_connecting.set()
+        _terminate_active_stream_proc()
 
 def check_gitattributes_safety():
     """Verify that .gitattributes is safe and doesn't corrupt binary files."""
@@ -1510,24 +1661,35 @@ def fetch_cluster_results(branch, commit_sha=None, silent_if_no_changes=False):
 
 
 
-def shadow_run(skip_code: bool = False, priority: str = None):
+def shadow_run(skip_code: bool = False, priority: str = None, resilient: bool = False):
     """Package current workspace changes, shadow commit, shadow push, and stream logs."""
-    global RUN_ID, BRANCH, COMMIT_SHA, USER_INTERRUPTED, RUN_IS_LOCAL
+    global RUN_ID, BRANCH, COMMIT_SHA, USER_INTERRUPTED, RUN_IS_LOCAL, RUN_RESILIENT, DETACH_ON_INTERRUPT, _DETACHED, _CLEANUP_DONE
     RUN_IS_LOCAL = False
-    
-    clean_old_results()
-    
+    RUN_RESILIENT = bool(resilient)
+    DETACH_ON_INTERRUPT = bool(resilient)
+    _DETACHED = False
+
     check_gitattributes_safety()
     check_gh_auth()
     user = get_current_user()
+    repo = get_repo_full_name()
     BRANCH = f"cluster-draft/{user}"
 
-    print(f"🏗️  Preparing shadow push for user: {user} (including untracked files)")
+    # Guard against accidentally overwriting an active resilient run by the same user on this repo
+    guard_action = _confirm_or_attach_existing_resilient_run(is_local=False, user=user, repo=repo)
+    if guard_action == "handled":
+        _CLEANUP_DONE = True
+        return
+
+    clean_old_results()
+
+    mode_label = " [RESILIENT]" if resilient else ""
+    print(f"🏗️  Preparing shadow push for user: {user}{mode_label} (including untracked files)")
 
     # Create temporary file for Git index to prevent polluting the user's workspace index
     fd, temp_index_path = tempfile.mkstemp()
     os.close(fd)
-    
+
     commit_sha = None
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = temp_index_path
@@ -1546,6 +1708,8 @@ def shadow_run(skip_code: bool = False, priority: str = None):
             commit_msg += " [skip-code-invalidation]"
         if priority:
             commit_msg += f" [priority={priority}]"
+        if resilient:
+            commit_msg += " [resilient]"
         res_commit = subprocess.run(
             ["git", "commit-tree", tree, "-p", "HEAD", "-m", commit_msg],
             env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
@@ -1583,7 +1747,7 @@ def shadow_run(skip_code: bool = False, priority: str = None):
     print("⏳ Waiting for GitHub Actions to trigger...")
     time.sleep(4)
     run_id = None
-    
+
     for attempt in range(30):
         try:
             res = subprocess.run(["gh", "run", "list", "--branch", target_tag, "--limit", "1", "--json", "databaseId,status"], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -1616,21 +1780,44 @@ def shadow_run(skip_code: bool = False, priority: str = None):
 
     RUN_ID = run_id
 
-    # Persist run state so orphan recovery works if we are force-killed
+    # Persist run state (fast 2s headnode probe so off-VPN startup stays snappy)
     headnode_url = discover_headnode_url()
     cluster_token = discover_cluster_token()
-    job_id = find_job_id_from_headnode(headnode_url, REPO_FULL_NAME, BRANCH, cluster_token=cluster_token) if headnode_url else None
-    save_run_state(run_id, BRANCH, commit_sha, job_id=job_id, headnode_url=headnode_url)
+    job_id = (
+        find_job_id_from_headnode(headnode_url, REPO_FULL_NAME, BRANCH, cluster_token=cluster_token, timeout=2)
+        if headnode_url
+        else None
+    )
+    save_run_state(
+        run_id,
+        BRANCH,
+        commit_sha,
+        job_id=job_id,
+        headnode_url=headnode_url,
+        is_local=False,
+        resilient=resilient,
+        repo=repo,
+    )
 
-    print(f"📺 Streaming logs for run {run_id} (Ctrl+C to cancel)...")
-    
+    if resilient:
+        print(f"🛡️  Resilient mode active (Run {run_id}): closing this terminal, pressing Ctrl+C, or shutting down your PC will NOT stop the cluster job.")
+        print(f"   Resume from any PC (no VPN): cluster-run attach  |  Manage / stop: cluster-run jobs  |  Cancel: cluster-run cancel {run_id}")
+        print(f"📺 Streaming live logs for run {run_id} (Ctrl+C to detach without cancelling)...")
+    else:
+        print(f"📺 Streaming logs for run {run_id} (Ctrl+C to cancel)...")
+
     try:
-        stream_logs(run_id, commit_sha, BRANCH)
+        stream_logs(run_id, commit_sha, BRANCH, resilient=resilient, detach_on_interrupt=resilient)
     except KeyboardInterrupt:
+        if resilient:
+            _DETACHED = True
+            _CLEANUP_DONE = True
+            mark_run_state_detached()
+            _print_detached_banner(run_id=run_id, job_id=(read_run_state() or {}).get("job_id"), is_local=False)
+            sys.exit(0)
         USER_INTERRUPTED = True
         print("\n🛑 Execution interrupted by user.")
-        # cleanup() (called via finally in main) will sync results,
-        # cancel the GHA run, and delete the branch.
+        # cleanup() (called via finally in main) will sync results and cancel the GHA run.
         sys.exit(130)
 
     # Check final status
@@ -1655,6 +1842,7 @@ def shadow_run(skip_code: bool = False, priority: str = None):
     print("📥 Fetching updated results (metrics, plots, dvc.lock) from cluster...")
     sync_success, _ = fetch_cluster_results(BRANCH, COMMIT_SHA)
     clear_run_state()
+    _CLEANUP_DONE = True
 
     if conclusion != "success":
         if sync_success:
@@ -2173,22 +2361,24 @@ def format_multi_machine_log_line(line, nodes_data=None):
     return line
 
 
-def stream_local_job_logs_and_wait(job_id, headnode_url, cluster_token=None, is_parallel=False):
+def stream_local_job_logs_and_wait(job_id, headnode_url, cluster_token=None, is_parallel=False, cancel_on_interrupt=True):
     """Poll job status and stream live logs directly from headnode API for a local run.
     
     En mode parallèle (job soumis avec plan), utilise GET /job_logs/<job_id>?offset=
     (logs agrégés [nœud@machine], offset sans perte ni doublon) et résumé par nœud.
     En mode classique, utilise l'ancien endpoint /api/jobs/<job_id>/logs?offset=.
-    Ctrl+C annule immédiatement le job complet via POST /api/jobs/<job_id>/stop.
+    When cancel_on_interrupt=True (default), Ctrl+C cancels the job via POST /api/jobs/<job_id>/stop.
+    When cancel_on_interrupt=False (--resilient or attach), Ctrl+C detaches without stopping the job.
     """
     try:
         return _stream_local_job_logs_and_wait_impl(job_id, headnode_url, cluster_token, is_parallel)
     except KeyboardInterrupt:
-        global USER_INTERRUPTED
-        USER_INTERRUPTED = True
-        print(f"\n🛑 Interruption utilisateur (Ctrl+C). Annulation du job complet {job_id} sur le cluster...")
-        _headnode_stop_job(job_id, headnode_url, cluster_token)
         close_log_redirection()
+        if cancel_on_interrupt:
+            global USER_INTERRUPTED
+            USER_INTERRUPTED = True
+            print(f"\n🛑 Interruption utilisateur (Ctrl+C). Annulation du job complet {job_id} sur le cluster...")
+            _headnode_stop_job(job_id, headnode_url, cluster_token)
         raise
 
 
@@ -2360,18 +2550,14 @@ def _stream_local_job_logs_and_wait_impl(job_id, headnode_url, cluster_token=Non
         time.sleep(sleep_int)
 
 
-def local_run(skip_code: bool = False, priority: str = None):
+def local_run(skip_code: bool = False, priority: str = None, resilient: bool = False):
     """Package local workspace source, submit to headnode via HTTP, and stream logs directly."""
-    global BRANCH, COMMIT_SHA, USER_INTERRUPTED, _CLEANUP_DONE, RUN_IS_LOCAL
+    global BRANCH, COMMIT_SHA, USER_INTERRUPTED, _CLEANUP_DONE, RUN_IS_LOCAL, RUN_RESILIENT, DETACH_ON_INTERRUPT, _DETACHED
     RUN_IS_LOCAL = True
+    RUN_RESILIENT = bool(resilient)
+    DETACH_ON_INTERRUPT = bool(resilient)
+    _DETACHED = False
     os.environ['DVC_NO_ANALYTICS'] = '1'
-
-    clean_old_results()
-
-    if skip_code:
-        print("[cluster-run] Realigning local dvc.lock for code-only changes (--skip-code)...")
-        from src.runner.dvc_realign import realign_dvc_lock
-        realign_dvc_lock(".", strict_guardrails=True)
 
     headnode_url = discover_headnode_url()
     if not headnode_url:
@@ -2386,6 +2572,20 @@ def local_run(skip_code: bool = False, priority: str = None):
     BRANCH = f"local-draft/{username}"
     COMMIT_SHA = "local-snapshot"
 
+    guard_action = _confirm_or_attach_existing_resilient_run(
+        is_local=True, user=username, repo=repo, headnode_url=headnode_url, cluster_token=cluster_token
+    )
+    if guard_action == "handled":
+        _CLEANUP_DONE = True
+        return
+
+    clean_old_results()
+
+    if skip_code:
+        print("[cluster-run] Realigning local dvc.lock for code-only changes (--skip-code)...")
+        from src.runner.dvc_realign import realign_dvc_lock
+        realign_dvc_lock(".", strict_guardrails=True)
+
     job_priority = priority or config.get("priority", "normal")
     if job_priority:
         job_priority = str(job_priority).strip().lower()
@@ -2395,7 +2595,8 @@ def local_run(skip_code: bool = False, priority: str = None):
     else:
         job_priority = "normal"
 
-    print(f"🏠 [LOCAL MODE] Submitting job for user: {username} (repo: {repo}, branch: {BRANCH}, priority: {job_priority})")
+    mode_label = " [RESILIENT]" if resilient else ""
+    print(f"🏠 [LOCAL MODE]{mode_label} Submitting job for user: {username} (repo: {repo}, branch: {BRANCH}, priority: {job_priority})")
 
     archive_path = package_local_source(".")
     source_transfer_id = None
@@ -2513,24 +2714,576 @@ def local_run(skip_code: bool = False, priority: str = None):
         print(f"❌ Connection error to Headnode submit_job ({submit_url}): {e}", file=sys.stderr)
         sys.exit(1)
 
-    save_run_state(run_id=None, branch=BRANCH, commit_sha=COMMIT_SHA, job_id=job_id, headnode_url=headnode_url, is_local=True)
+    save_run_state(
+        run_id=None,
+        branch=BRANCH,
+        commit_sha=COMMIT_SHA,
+        job_id=job_id,
+        headnode_url=headnode_url,
+        is_local=True,
+        resilient=resilient,
+        repo=repo,
+    )
 
-    print(f"📺 Polling status & streaming logs for local job {job_id[:12]}... (Ctrl+C to cancel)")
+    if resilient:
+        print(f"🛡️  Resilient local mode active (Job {job_id[:12]}): closing this terminal, pressing Ctrl+C, or shutting down your PC will NOT stop the cluster job.")
+        print(f"   Resume: cluster-run --local attach {job_id[:12]}  |  Manage / stop: cluster-run --local jobs  |  Cancel: cluster-run --local cancel {job_id[:12]}")
+        print(f"📺 Polling status & streaming logs for local job {job_id[:12]}... (Ctrl+C to detach without cancelling)")
+    else:
+        print(f"📺 Polling status & streaming logs for local job {job_id[:12]}... (Ctrl+C to cancel)")
 
     try:
-        ret_code = stream_local_job_logs_and_wait(job_id, headnode_url, cluster_token, is_parallel=(plan is not None))
+        ret_code = stream_local_job_logs_and_wait(
+            job_id,
+            headnode_url,
+            cluster_token,
+            is_parallel=(plan is not None),
+            cancel_on_interrupt=not resilient,
+        )
         clear_run_state()
         _CLEANUP_DONE = True
         if ret_code != 0:
             sys.exit(ret_code)
     except KeyboardInterrupt:
+        if resilient:
+            _DETACHED = True
+            _CLEANUP_DONE = True
+            mark_run_state_detached()
+            _print_detached_banner(run_id=None, job_id=job_id, is_local=True)
+            sys.exit(0)
         USER_INTERRUPTED = True
         print("\n🛑 Execution interrupted by user.")
         _headnode_stop_job(job_id, headnode_url, cluster_token)
         cleanup()
         sys.exit(130)
 
+
+# ---------------------------------------------------------------------------
+# Multi-PC Run Discovery, Resilient Attach & Interactive Job Management Menu
+# ---------------------------------------------------------------------------
+
+_ACTIVE_GHA_STATUSES = {"in_progress", "queued", "waiting", "pending", "requested"}
+
+
+def _is_active_gha_status(status):
+    return str(status or "").lower() in _ACTIVE_GHA_STATUSES
+
+
+def _list_gha_runs(limit=15):
+    """Fetch recent Cluster-CI workflow runs via GitHub CLI (works outside VPN)."""
+    try:
+        res = subprocess.run(
+            [
+                "gh", "run", "list",
+                "--workflow", "Cluster-CI Execution",
+                "--limit", str(limit),
+                "--json", "databaseId,status,conclusion,headBranch,headSha,displayTitle,createdAt,url",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            return data if isinstance(data, list) else []
+    except Exception:
+        pass
+    return []
+
+
+def _is_resilient_run(run_info, local_state=None):
+    title = str((run_info or {}).get("displayTitle") or "")
+    if "[resilient]" in title.lower():
+        return True
+    if local_state and local_state.get("resilient"):
+        if str(local_state.get("run_id")) == str((run_info or {}).get("databaseId")):
+            return True
+    return False
+
+
+def _resolve_branch_for_run(run_info, default_user):
+    """Infer the Git branch to sync metrics/plots from for a given GHA run."""
+    title = str((run_info or {}).get("displayTitle") or "")
+    m = re.search(r"Shadow commit for\s+([A-Za-z0-9_.-]+)", title)
+    if m:
+        return f"cluster-draft/{m.group(1)}"
+    local_state = read_run_state()
+    if local_state and str(local_state.get("run_id")) == str((run_info or {}).get("databaseId")) and local_state.get("branch"):
+        return local_state["branch"]
+    head_branch = str((run_info or {}).get("headBranch") or "").strip()
+    if head_branch and head_branch not in ("cluster-run", "cluster-run-skip-code"):
+        return head_branch
+    return f"cluster-draft/{default_user}"
+
+
+def _find_active_gha_runs(username=None):
+    """Return active GHA runs sorted with current user's resilient/shadow runs first."""
+    runs = _list_gha_runs(limit=20)
+    active = [r for r in runs if _is_active_gha_status(r.get("status"))]
+    local_state = read_run_state()
+
+    def _sort_key(r):
+        title = str(r.get("displayTitle") or "")
+        is_mine = bool(username and (f"Shadow commit for {username}" in title or (local_state and str(local_state.get("run_id")) == str(r.get("databaseId")))))
+        is_res = _is_resilient_run(r, local_state)
+        return (0 if is_mine else 1, 0 if is_res else 1)
+
+    active.sort(key=_sort_key)
+    return active
+
+
+def _find_active_local_jobs(headnode_url, repo=None, username=None, cluster_token=None, timeout=5):
+    """Query Headnode /scheduler_status for active/queued jobs (local-mode safe, zero GitHub calls)."""
+    if not headnode_url:
+        return []
+    try:
+        data = _fetch_scheduler_status(headnode_url, cluster_token=cluster_token, timeout=timeout) or {}
+    except Exception:
+        return []
+
+    jobs = []
+    seen = set()
+    for w in data.get("workers", []) or []:
+        aj = w.get("active_job")
+        if isinstance(aj, dict) and aj.get("job_id"):
+            jid = str(aj["job_id"])
+            if jid not in seen:
+                seen.add(jid)
+                item = dict(aj)
+                item["_display_status"] = f"running@{w.get('hostname') or 'worker'}"
+                item["_active"] = True
+                jobs.append(item)
+    for q_item in data.get("queue", []) or []:
+        if isinstance(q_item, dict) and q_item.get("job_id"):
+            jid = str(q_item["job_id"])
+            if jid not in seen:
+                seen.add(jid)
+                item = dict(q_item)
+                item["_display_status"] = "queued"
+                item["_active"] = True
+                jobs.append(item)
+
+    if repo:
+        repo_matches = [j for j in jobs if j.get("repo") == repo]
+        if repo_matches:
+            jobs = repo_matches
+    if username:
+        jobs.sort(key=lambda j: (0 if j.get("username") == username else 1, 0 if str(j.get("branch") or "").startswith("local-draft/") else 1))
+    return jobs
+
+
+def _cancel_gha_run_clean(run_id, branch=None, headnode_url=None, cluster_token=None, repo=None, user=None):
+    """Stop a GHA-triggered run cleanly (works both on VPN and off VPN).
+
+    When Headnode is reachable (fast 2s probe), stops the cluster job immediately first.
+    Always calls `gh run cancel <run_id>`, which signals submit_job.py inside the cluster
+    to call POST /api/jobs/<id>/stop even when this laptop is completely off VPN.
+    """
+    draft_branch = f"cluster-draft/{user}" if user else branch
+    local_state = read_run_state()
+
+    if headnode_url:
+        job_id = None
+        if local_state and (not run_id or str(local_state.get("run_id")) == str(run_id)):
+            job_id = local_state.get("job_id")
+        if not job_id and repo and branch:
+            job_id = find_job_id_from_headnode(headnode_url, repo, branch=branch, cluster_token=cluster_token, timeout=2)
+        if not job_id and repo and draft_branch and draft_branch != branch:
+            job_id = find_job_id_from_headnode(headnode_url, repo, branch=draft_branch, cluster_token=cluster_token, timeout=2)
+        if not job_id and repo and user:
+            job_id = find_job_id_from_headnode(headnode_url, repo, username=user, cluster_token=cluster_token, timeout=2)
+        if job_id:
+            print(f"🔌 Stopping job {job_id[:12]}... on cluster headnode...")
+            _headnode_stop_job(job_id, headnode_url, cluster_token, timeout=2, quiet_unreachable=True)
+
+    print(f"🛑 Cancelling GitHub Actions run {run_id} (cluster runner will stop containers cleanly)...")
+    res = subprocess.run(["gh", "run", "cancel", str(run_id)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        print(f"⚠️  gh run cancel returned code {res.returncode}: {err}", file=sys.stderr)
+    else:
+        print(f"✅ Cancellation sent for run {run_id}.")
+
+    if local_state and str(local_state.get("run_id")) == str(run_id):
+        clear_run_state()
+    return res.returncode == 0
+
+
+def _attach_gha_run(run_info, default_user, branch_override=None, return_on_detach=False):
+    """Attach to an active GHA run from any PC (no VPN required) via the ppng.io relay."""
+    global RUN_ID, BRANCH, COMMIT_SHA, DETACH_ON_INTERRUPT, _RETURN_TO_MENU_ON_INTERRUPT, _DETACHED, _CLEANUP_DONE
+    run_id = str(run_info.get("databaseId") or "")
+    head_sha = run_info.get("headSha")
+    status = run_info.get("status")
+    branch = branch_override or _resolve_branch_for_run(run_info, default_user)
+
+    if not _is_active_gha_status(status):
+        print(f"ℹ️  Run {run_id} is already {status} ({run_info.get('conclusion') or 'done'}). Showing archived logs...")
+        init_log_redirection()
+        try:
+            res = subprocess.run(["gh", "run", "view", run_id, "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split("\t")
+                    content = parts[2] if len(parts) >= 3 else line
+                    content = content.replace("\ufeff", "")
+                    content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
+                    content = content.replace("##[group]", "▶️  ").replace("##[endgroup]", "")
+                    print_line(content)
+            else:
+                print(f"❌ Failed to fetch completed logs (exit code {res.returncode})", file=sys.stderr)
+        finally:
+            close_log_redirection()
+            print_log_summary()
+        return 0
+
+    prev_detach = DETACH_ON_INTERRUPT
+    prev_return = _RETURN_TO_MENU_ON_INTERRUPT
+    prev_run_id = RUN_ID
+    prev_branch = BRANCH
+    prev_sha = COMMIT_SHA
+    DETACH_ON_INTERRUPT = True
+    _RETURN_TO_MENU_ON_INTERRUPT = return_on_detach
+    RUN_ID = run_id
+    BRANCH = branch
+    COMMIT_SHA = head_sha
+
+    print(f"📺 Attaching to live run {run_id} ({branch}) via ppng.io tunnel... (Ctrl+C to detach without cancelling)")
+    try:
+        ret = stream_logs(run_id, head_sha, branch, resilient=True, detach_on_interrupt=True)
+        print("📥 Fetching updated results (metrics, plots, dvc.lock) from cluster...")
+        fetch_cluster_results(branch, head_sha)
+        local_state = read_run_state()
+        if local_state and str(local_state.get("run_id")) == str(run_id):
+            clear_run_state()
+        _CLEANUP_DONE = True
+        return ret
+    except KeyboardInterrupt:
+        if return_on_detach:
+            print(f"\n🔌 Detached from run {run_id} (job continues running on the cluster). Returning to jobs menu.\n")
+            return 0
+        _DETACHED = True
+        _CLEANUP_DONE = True
+        _print_detached_banner(run_id=run_id, job_id=(read_run_state() or {}).get("job_id"), is_local=False)
+        return 0
+    finally:
+        DETACH_ON_INTERRUPT = prev_detach
+        _RETURN_TO_MENU_ON_INTERRUPT = prev_return
+        RUN_ID = prev_run_id
+        BRANCH = prev_branch
+        COMMIT_SHA = prev_sha
+
+
+def _attach_local_job(job_id, headnode_url, cluster_token, return_on_detach=False):
+    """Attach to a running Headnode job (local or VPN) with safe Ctrl+C detach."""
+    global DETACH_ON_INTERRUPT, _RETURN_TO_MENU_ON_INTERRUPT, _DETACHED, _CLEANUP_DONE, RUN_IS_LOCAL
+    prev_detach = DETACH_ON_INTERRUPT
+    prev_return = _RETURN_TO_MENU_ON_INTERRUPT
+    DETACH_ON_INTERRUPT = True
+    _RETURN_TO_MENU_ON_INTERRUPT = return_on_detach
+    RUN_IS_LOCAL = True
+
+    print(f"📺 Attaching to Headnode job {job_id[:12]} on {headnode_url}... (Ctrl+C to detach without cancelling)")
+    try:
+        ret_code = stream_local_job_logs_and_wait(
+            job_id, headnode_url, cluster_token, cancel_on_interrupt=False
+        )
+        local_state = read_run_state()
+        if local_state and str(local_state.get("job_id")) == str(job_id):
+            clear_run_state()
+        _CLEANUP_DONE = True
+        return ret_code
+    except KeyboardInterrupt:
+        if return_on_detach:
+            print(f"\n🔌 Detached from job {job_id[:12]} (job continues running on the cluster). Returning to jobs menu.\n")
+            return 0
+        _DETACHED = True
+        _CLEANUP_DONE = True
+        _print_detached_banner(run_id=None, job_id=job_id, is_local=True)
+        return 0
+    finally:
+        DETACH_ON_INTERRUPT = prev_detach
+        _RETURN_TO_MENU_ON_INTERRUPT = prev_return
+
+
+def _confirm_or_attach_existing_resilient_run(is_local, user, repo, headnode_url=None, cluster_token=None):
+    """Guard against accidentally superseding an active resilient run when running cluster-run."""
+    local_state = read_run_state()
+
+    if is_local:
+        active_job_id = None
+        if local_state and local_state.get("resilient") and local_state.get("is_local") and local_state.get("job_id"):
+            active_jobs = _find_active_local_jobs(headnode_url, repo=repo, username=user, cluster_token=cluster_token, timeout=3)
+            for j in active_jobs:
+                if str(j.get("job_id")) == str(local_state.get("job_id")):
+                    active_job_id = str(j.get("job_id"))
+                    break
+        if not active_job_id:
+            return "continue"
+
+        if not sys.stdin.isatty():
+            print(f"ℹ️  Active resilient local job {active_job_id[:12]} detected (use 'cluster-run --local attach' to resume). Proceeding with new submission...")
+            return "continue"
+
+        print(f"\n⚠️  An active resilient local job is already running for this project: {active_job_id[:12]}")
+        print("   [a] Attach / resume live logs (default)")
+        print("   [n] Launch a new job anyway")
+        print("   [c] Cancel the active job")
+        print("   [q] Quit")
+        try:
+            choice = input("Choice [a/n/c/q] (default: a): ").strip().lower() or "a"
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return "handled"
+
+        if choice in ("a", "attach", "r", "resume"):
+            ret = _attach_local_job(active_job_id, headnode_url, cluster_token)
+            if ret != 0:
+                sys.exit(ret)
+            return "handled"
+        if choice in ("c", "cancel", "k", "kill"):
+            _headnode_stop_job(active_job_id, headnode_url, cluster_token)
+            clear_run_state()
+            return "handled"
+        if choice in ("q", "quit"):
+            return "handled"
+        return "continue"
+
+    # GitOps mode (works from any PC without VPN!)
+    active_runs = _find_active_gha_runs(username=user)
+    mine_resilient = [
+        r for r in active_runs
+        if _is_resilient_run(r, local_state)
+        and (
+            f"Shadow commit for {user}" in str(r.get("displayTitle") or "")
+            or (local_state and str(local_state.get("run_id")) == str(r.get("databaseId")))
+        )
+    ]
+    if not mine_resilient:
+        return "continue"
+
+    active_run = mine_resilient[0]
+    rid = str(active_run.get("databaseId"))
+    if not sys.stdin.isatty():
+        print(f"ℹ️  Active resilient run {rid} detected (use 'cluster-run attach' to resume). Proceeding with new submission...")
+        return "continue"
+
+    print("\n⚠️  An active resilient run is already running for this repository:")
+    print(f"   Run ID  : {rid} | Status: {active_run.get('status')} | Started: {active_run.get('createdAt', '')}")
+    print(f"   Title   : {active_run.get('displayTitle', '')}")
+    print("   [a] Attach / resume live logs (default)")
+    print("   [n] Launch a new run anyway (overwrites origin/cluster-draft branch)")
+    print("   [c] Cancel the active run")
+    print("   [q] Quit")
+    try:
+        choice = input("Choice [a/n/c/q] (default: a): ").strip().lower() or "a"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "handled"
+
+    if choice in ("a", "attach", "r", "resume"):
+        ret = _attach_gha_run(active_run, default_user=user)
+        if ret != 0:
+            sys.exit(ret)
+        return "handled"
+    if choice in ("c", "cancel", "k", "kill"):
+        _cancel_gha_run_clean(
+            rid,
+            branch=_resolve_branch_for_run(active_run, user),
+            headnode_url=discover_headnode_url(),
+            cluster_token=discover_cluster_token(),
+            repo=repo,
+            user=user,
+        )
+        return "handled"
+    if choice in ("q", "quit"):
+        return "handled"
+    return "continue"
+
+
+def _format_status_badge(status, conclusion=None):
+    st = str(status or "").lower()
+    conc = str(conclusion or "").lower()
+    if st in ("in_progress", "running") or st.startswith("running@"):
+        return f"🟢 {status}"
+    if st in ("queued", "pending", "waiting", "assigned", "requested"):
+        return f"🟡 {status}"
+    if conc == "success" or st == "completed":
+        return "✅ completed"
+    if conc == "cancelled":
+        return "🛑 cancelled"
+    if conc in ("failure", "timed_out") or st == "failed":
+        return f"❌ {conc or st}"
+    return status or "?"
+
+
+def run_jobs_menu(is_local=False):
+    """Interactive CLI job manager (`cluster-run jobs`): list, attach/resume, cancel, and sync."""
+    if is_local:
+        headnode_url = discover_headnode_url()
+        if not headnode_url:
+            print("❌ Error: HEADNODE_URL could not be discovered. Set HEADNODE_URL or configure .env.", file=sys.stderr)
+            sys.exit(1)
+        cluster_token = discover_cluster_token()
+        user = get_local_username()
+        repo = get_repo_full_name() if os.path.exists(".cluster-ci") else None
+
+        while True:
+            jobs = _find_active_local_jobs(headnode_url, repo=repo, username=user, cluster_token=cluster_token, timeout=5)
+            local_state = read_run_state()
+            print(f"\n📋 Cluster-CI Local Jobs — {headnode_url}" + (f" ({repo})" if repo else ""))
+            print("=" * 92)
+            if not jobs:
+                print("  (no active or queued jobs found on Headnode)")
+            else:
+                for idx, j in enumerate(jobs, 1):
+                    jid = str(j.get("job_id") or "")
+                    badge = _format_status_badge(j.get("_display_status") or j.get("status"))
+                    is_res = bool(local_state and local_state.get("resilient") and str(local_state.get("job_id")) == jid)
+                    mode_tag = "[resilient]" if is_res else "[local]"
+                    created = str(j.get("created_at") or "")[:19]
+                    print(f"  {idx:>2}. {badge:<20} {jid[:12]}  {mode_tag:<11} {j.get('username','?'):<12} {j.get('repo','?')}@{j.get('branch','?')} ({created})")
+            print("=" * 92)
+
+            if not sys.stdin.isatty():
+                print("💡 Attach: cluster-run --local attach <job_id>  |  Cancel: cluster-run --local cancel <job_id>")
+                return
+
+            print("Actions: [a N] Attach logs  |  [k N] Kill / Cancel job  |  [r] Refresh  |  [q] Quit")
+            try:
+                raw = input("Action (default: q): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return
+            if not raw or raw.lower() in ("q", "quit", "exit"):
+                return
+            parts = raw.split()
+            cmd = parts[0].lower()
+            if cmd in ("r", "refresh"):
+                continue
+            if not jobs:
+                print("ℹ️  No jobs available.")
+                continue
+            target_idx = 1
+            if len(parts) >= 2 and parts[1].isdigit():
+                target_idx = int(parts[1])
+            elif cmd.isdigit():
+                target_idx = int(cmd)
+                cmd = "a"
+            if target_idx < 1 or target_idx > len(jobs):
+                print(f"⚠️  Invalid job number '{target_idx}' (valid: 1..{len(jobs)}).")
+                continue
+            selected = jobs[target_idx - 1]
+            sel_jid = str(selected.get("job_id"))
+            if cmd in ("a", "attach", "resume", "v", "view"):
+                _attach_local_job(sel_jid, headnode_url, cluster_token, return_on_detach=True)
+            elif cmd in ("k", "kill", "c", "cancel", "stop"):
+                try:
+                    confirm = input(f"Confirm cancel local job {sel_jid[:12]} ({selected.get('repo')}@{selected.get('branch')})? [y/N]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    continue
+                if confirm in ("y", "yes", "o", "oui"):
+                    _headnode_stop_job(sel_jid, headnode_url, cluster_token)
+                    if local_state and str(local_state.get("job_id")) == sel_jid:
+                        clear_run_state()
+                else:
+                    print("Cancelled action aborted.")
+            else:
+                print(f"⚠️  Unknown action '{raw}'. Use a [N], k [N], r, or q.")
+        return
+
+    # GitOps mode (works from any PC, ZERO VPN required!)
+    check_gh_auth()
+    user = get_current_user()
+    repo = get_repo_full_name()
+    headnode_url = discover_headnode_url()
+    cluster_token = discover_cluster_token()
+
+    while True:
+        runs = _list_gha_runs(limit=12)
+        local_state = read_run_state()
+        print(f"\n📋 Cluster-CI Jobs — {repo} ({user})")
+        print("=" * 98)
+        if not runs:
+            print("  (no workflow runs found)")
+        else:
+            for idx, r in enumerate(runs, 1):
+                rid = str(r.get("databaseId") or "")
+                badge = _format_status_badge(r.get("status"), r.get("conclusion"))
+                mode_tag = "[resilient]" if _is_resilient_run(r, local_state) else "standard"
+                created = str(r.get("createdAt") or "").replace("T", " ").replace("Z", "")
+                title = str(r.get("displayTitle") or "")
+                if len(title) > 42:
+                    title = title[:39] + "..."
+                print(f"  {idx:>2}. {badge:<16} {rid:<13} {mode_tag:<11} {created:<19}  {title}")
+        print("=" * 98)
+
+        if not sys.stdin.isatty():
+            print("💡 Attach: cluster-run attach [run_id]  |  Cancel: cluster-run cancel [run_id]  |  Sync: cluster-run sync")
+            return
+
+        active_indices = [i for i, r in enumerate(runs, 1) if _is_active_gha_status(r.get("status"))]
+        default_idx = active_indices[0] if active_indices else 1
+        print(f"Actions: [a N] Attach logs  |  [k N] Kill / Cancel job  |  [s N] Sync results  |  [r] Refresh  |  [q] Quit  (default #{default_idx})")
+        try:
+            raw = input("Action (default: q): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not raw or raw.lower() in ("q", "quit", "exit"):
+            return
+        parts = raw.split()
+        cmd = parts[0].lower()
+        if cmd in ("r", "refresh"):
+            continue
+        if not runs:
+            print("ℹ️  No runs available.")
+            continue
+
+        target_idx = default_idx
+        if len(parts) >= 2 and parts[1].isdigit():
+            target_idx = int(parts[1])
+        elif cmd.isdigit():
+            target_idx = int(cmd)
+            cmd = "a"
+        if target_idx < 1 or target_idx > len(runs):
+            print(f"⚠️  Invalid run number '{target_idx}' (valid: 1..{len(runs)}).")
+            continue
+
+        selected = runs[target_idx - 1]
+        sel_rid = str(selected.get("databaseId"))
+        sel_branch = _resolve_branch_for_run(selected, user)
+
+        if cmd in ("a", "attach", "resume", "v", "view"):
+            _attach_gha_run(selected, default_user=user, branch_override=sel_branch, return_on_detach=True)
+        elif cmd in ("k", "kill", "c", "cancel", "stop"):
+            if not _is_active_gha_status(selected.get("status")):
+                print(f"ℹ️  Run {sel_rid} is already {selected.get('status')} ({selected.get('conclusion') or 'done'}).")
+                continue
+            try:
+                confirm = input(f"Confirm cancel run {sel_rid} ({selected.get('displayTitle', '')})? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if confirm in ("y", "yes", "o", "oui"):
+                _cancel_gha_run_clean(
+                    sel_rid,
+                    branch=sel_branch,
+                    headnode_url=headnode_url,
+                    cluster_token=cluster_token,
+                    repo=repo,
+                    user=user,
+                )
+            else:
+                print("Cancellation aborted.")
+        elif cmd in ("s", "sync"):
+            print(f"📥 Syncing results from origin/{sel_branch}...")
+            fetch_cluster_results(sel_branch, selected.get("headSha"))
+        else:
+            print(f"⚠️  Unknown action '{raw}'. Use a [N], k [N], s [N], r, or q.")
+
+
 def main():
+    global DETACH_ON_INTERRUPT
     # Force standard output streams to use UTF-8 to prevent UnicodeEncodeError under Windows CMD/PowerShell
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -2545,41 +3298,68 @@ def main():
     atexit.register(cleanup)
 
     parser = argparse.ArgumentParser(description="Cluster-CI Command Line Interface")
-    parser.add_argument("command", nargs="?", default=None, choices=["list", "view", "cancel", "sync", "attach", "queue"],
-                        help="Action to perform (default: submit a new shadow run or local run)")
-    parser.add_argument("run_id", nargs="?", default=None,
-                        help="Target GHA run ID for 'view'/'cancel', or Headnode job ID (full or prefix) for 'cancel'/'attach'")
-    parser.add_argument("--job-id", dest="job_id", default=None,
-                        help="Explicit Headnode job ID (full UUID or short prefix) for 'cancel' or 'attach'")
-    parser.add_argument("--branch", default=None,
-                        help="Target branch override (e.g. main) when resolving a Headnode job in 'cancel'")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default=None,
+        choices=["list", "view", "cancel", "sync", "attach", "resume", "queue", "jobs"],
+        help="Action to perform (default: submit a new shadow run or local run)",
+    )
+    parser.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Target GHA run ID for 'view'/'cancel'/'attach', or Headnode job ID (full or prefix) for 'cancel'/'attach'",
+    )
+    parser.add_argument(
+        "--job-id",
+        dest="job_id",
+        default=None,
+        help="Explicit Headnode job ID (full UUID or short prefix) for 'cancel' or 'attach'",
+    )
+    parser.add_argument(
+        "--branch",
+        default=None,
+        help="Target branch override (e.g. main) when resolving a Headnode job in 'cancel' or 'attach'",
+    )
     parser.add_argument("--local", action="store_true", help="Submit local workspace without Git push")
-    parser.add_argument("--skip-code-invalidation", "--skip-code", action="store_true",
-                        help="Realign dvc.lock for code-only changes without invalidating pipeline stages")
-    parser.add_argument("--priority", choices=["high", "normal", "low", "extra_low"], default=None,
-                        help="Scheduling priority (high, normal, low, extra_low)")
+    parser.add_argument(
+        "--resilient",
+        action="store_true",
+        help="Keep the cluster job running if Ctrl+C is pressed, the terminal closes, or the PC shuts down (resume later from any PC with 'cluster-run attach' or manage via 'cluster-run jobs')",
+    )
+    parser.add_argument(
+        "--skip-code-invalidation",
+        "--skip-code",
+        action="store_true",
+        help="Realign dvc.lock for code-only changes without invalidating pipeline stages",
+    )
+    parser.add_argument(
+        "--priority",
+        choices=["high", "normal", "low", "extra_low"],
+        default=None,
+        help="Scheduling priority (high, normal, low, extra_low)",
+    )
 
     args = parser.parse_args()
 
     has_explicit_headnode_job = bool(args.job_id) or (args.run_id is not None and not str(args.run_id).isdigit())
 
-    if args.local and (
-        args.command not in (None, "attach", "queue", "cancel")
-        or (args.command == "cancel" and not has_explicit_headnode_job)
-    ):
-        parser.error("--local supports submission, attach, queue, and cancel <job_id>; GitHub commands are not available in local mode")
+    if args.local and args.command not in (None, "attach", "resume", "queue", "cancel", "jobs"):
+        parser.error("--local supports submission, attach/resume, jobs, queue, and cancel; GitHub commands are not available in local mode")
 
-    # Commands that talk directly to the Headnode do not require being inside a .cluster-ci repository
+    # Commands that talk directly to the Headnode with an explicit job ID do not require being inside a .cluster-ci repository
     is_direct_headnode_cmd = (
         args.command == "queue"
-        or args.command == "attach"
+        or (args.command in ("attach", "resume") and has_explicit_headnode_job)
         or (args.command == "cancel" and has_explicit_headnode_job)
+        or (args.command == "jobs" and args.local and not os.path.exists(".cluster-ci"))
     )
     if not is_direct_headnode_cmd:
         check_and_redirect_cwd()
         check_dependencies(require_gh=not args.local)
 
-    # Recover any orphaned run ONLY before launching a new run (never destroy unrelated active jobs on queue/view/cancel)
+    # Recover any orphaned non-resilient run ONLY before launching a new run
     if args.command is None:
         recover_orphaned_run()
 
@@ -2595,46 +3375,50 @@ def main():
             print(f"❌ Error querying cluster queue at {headnode_url}: {e}", file=sys.stderr)
             sys.exit(1)
 
+    elif args.command == "jobs":
+        run_jobs_menu(is_local=args.local)
+
     elif args.command == "list":
         subprocess.run(["gh", "run", "list", "--workflow", "Cluster-CI Execution"])
-    
+
     elif args.command == "view":
         check_gh_auth()
         user = get_current_user()
-        branch = f"cluster-draft/{user}"
-        
         run_id = args.run_id
+        selected_run = None
+
         if not run_id:
+            active = _find_active_gha_runs(username=user)
+            if active:
+                selected_run = active[0]
+                run_id = str(selected_run.get("databaseId"))
+            else:
+                recent = _list_gha_runs(limit=1)
+                if recent:
+                    selected_run = recent[0]
+                    run_id = str(selected_run.get("databaseId"))
+            if not run_id:
+                print("Usage: cluster-run view [run_id]", file=sys.stderr)
+                sys.exit(1)
+
+        if not selected_run:
             try:
-                res = subprocess.run(["gh", "run", "list", "--branch", "cluster-run", "--limit", "1", "--json", "databaseId"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-                runs = json.loads(res.stdout) if res.returncode == 0 else []
-                if runs:
-                    run_id = str(runs[0].get("databaseId"))
+                res = subprocess.run(
+                    ["gh", "run", "view", str(run_id), "--json", "databaseId,status,conclusion,headSha,headBranch,displayTitle,url"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                )
+                if res.returncode == 0:
+                    selected_run = json.loads(res.stdout)
             except Exception:
                 pass
-            
-            if not run_id:
-                print("Usage: cluster-run view <run_id>", file=sys.stderr)
-                sys.exit(1)
-        
-        # Check run status and headSha to determine if we can stream live logs
-        try:
-            res = subprocess.run(["gh", "run", "view", str(run_id), "--json", "status,headSha"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
-            if res.returncode == 0:
-                info = json.loads(res.stdout)
-                status = info.get("status")
-                head_sha = info.get("headSha")
-                if status in ("in_progress", "queued"):
-                    # We can always call stream_logs, it will handle fallback if head_sha is missing
-                    try:
-                        stream_logs(run_id, head_sha, branch)
-                    except KeyboardInterrupt:
-                        print("\n🛑 Stream interrupted by user.")
-                    return
-        except Exception:
-            pass
 
-        # Fallback to historical logs if completed
+        if selected_run and _is_active_gha_status(selected_run.get("status")):
+            ret = _attach_gha_run(selected_run, default_user=user, branch_override=args.branch)
+            if ret != 0:
+                sys.exit(ret)
+            return
+
+        # Completed run: show full archived logs from GitHub Actions
         init_log_redirection()
         try:
             res = subprocess.run(["gh", "run", "view", str(run_id), "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -2655,7 +3439,7 @@ def main():
     elif args.command == "sync":
         check_gh_auth()
         user = get_current_user()
-        branch = f"cluster-draft/{user}"
+        branch = args.branch or f"cluster-draft/{user}"
         print(f"📥 Manual sync from origin/{branch}...")
         success, _ = fetch_cluster_results(branch)
         if not success:
@@ -2671,6 +3455,21 @@ def main():
         if not explicit_job_id and run_id and not str(run_id).isdigit():
             explicit_job_id = run_id
             run_id = None
+
+        # In --local mode without explicit job_id, resolve from local state file or active Headnode jobs
+        if args.local and not explicit_job_id:
+            local_state = read_run_state()
+            if local_state and local_state.get("is_local") and local_state.get("job_id"):
+                explicit_job_id = local_state.get("job_id")
+            elif headnode_url:
+                repo = get_repo_full_name()
+                local_user = get_local_username()
+                active_local = _find_active_local_jobs(headnode_url, repo=repo, username=local_user, cluster_token=cluster_token, timeout=5)
+                if active_local:
+                    explicit_job_id = active_local[0].get("job_id")
+            if not explicit_job_id:
+                print("❌ No active local job found to cancel. Specify --job-id <id> or inspect with 'cluster-run --local jobs'.", file=sys.stderr)
+                sys.exit(1)
 
         if explicit_job_id:
             if not headnode_url:
@@ -2689,101 +3488,135 @@ def main():
 
         check_gh_auth()
         user = get_current_user()
+        repo = get_repo_full_name()
         draft_branch = f"cluster-draft/{user}"
-        current_branch = args.branch
-        if not current_branch:
+        target_branch = args.branch
+
+        if not run_id:
+            # 1. Prefer active GHA runs across ALL trigger tags (cluster-run, cluster-run-skip-code, etc.)
+            active_runs = _find_active_gha_runs(username=user)
+            if active_runs:
+                run_id = str(active_runs[0].get("databaseId"))
+                if not target_branch:
+                    target_branch = _resolve_branch_for_run(active_runs[0], user)
+            else:
+                # 2. Fallback to persisted local state file if present
+                local_state = read_run_state()
+                if local_state and local_state.get("run_id"):
+                    run_id = str(local_state.get("run_id"))
+                    if not target_branch:
+                        target_branch = local_state.get("branch")
+
+            if not run_id:
+                print("ℹ️  No active Cluster-CI run found to cancel. Use 'cluster-run jobs' to inspect runs or pass a run_id / --job-id.", file=sys.stderr)
+                sys.exit(1)
+
+        if not target_branch:
             try:
                 br_res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
                 if br_res.returncode == 0 and br_res.stdout.strip() and br_res.stdout.strip() != "HEAD":
-                    current_branch = br_res.stdout.strip()
+                    target_branch = br_res.stdout.strip()
             except Exception:
                 pass
+            target_branch = target_branch or draft_branch
 
-        if not run_id:
-            try:
-                res = subprocess.run(["gh", "run", "list", "--branch", "cluster-run", "--limit", "1", "--json", "databaseId"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-                runs = json.loads(res.stdout) if res.returncode == 0 else []
-                if runs:
-                    run_id = str(runs[0].get("databaseId"))
-            except Exception:
-                pass
-
-            if not run_id:
-                print("Usage: cluster-run cancel [run_id] | cluster-run cancel --job-id <job_id>", file=sys.stderr)
-                sys.exit(1)
-
-        # 0. Stop job on headnode FIRST (searches state file, requested/current branch, draft branch, and active user jobs)
-        repo = get_repo_full_name()
-        if headnode_url:
-            job_id = None
-            try:
-                if os.path.exists(STATE_FILE):
-                    with open(STATE_FILE, "r", encoding="utf-8") as f:
-                        state = json.load(f)
-                        if not run_id or str(state.get("run_id")) == str(run_id):
-                            job_id = state.get("job_id")
-            except Exception:
-                pass
-            if not job_id and args.branch:
-                job_id = find_job_id_from_headnode(headnode_url, repo, branch=args.branch, cluster_token=cluster_token)
-            if not job_id:
-                job_id = find_job_id_from_headnode(headnode_url, repo, branch=draft_branch, cluster_token=cluster_token)
-            if not job_id and current_branch and current_branch != draft_branch:
-                job_id = find_job_id_from_headnode(headnode_url, repo, branch=current_branch, cluster_token=cluster_token)
-            if not job_id:
-                job_id = find_job_id_from_headnode(headnode_url, repo, username=user, cluster_token=cluster_token)
-            if job_id:
-                print(f"🔌 Stopping job {job_id[:12]}... on cluster headnode...")
-                _headnode_stop_job(job_id, headnode_url, cluster_token)
-            else:
-                print("⚠️  Could not find matching active job_id on headnode. Proceeding with GHA cancel only.")
-        else:
-            print("⚠️  Headnode URL not found. Proceeding with GHA cancel only.")
-
-        # 2. Cancel the GHA run
-        print(f"🛑 Cancelling run {run_id}...")
-        subprocess.run(["gh", "run", "cancel", run_id])
-
-        # NOTE: Draft branch is intentionally preserved.
-        # Its results remain accessible via the cross-branch artifact viewer.
-        # The next cluster-run will overwrite it via --force push.
+        _cancel_gha_run_clean(
+            run_id,
+            branch=target_branch,
+            headnode_url=headnode_url,
+            cluster_token=cluster_token,
+            repo=repo,
+            user=user,
+        )
         print(f"ℹ️  Branch origin/{draft_branch} preserved (results accessible via dashboard).")
 
-        # 3. Clear state file
-        clear_run_state()
-
-    elif args.command == "attach":
-        job_id = args.job_id or args.run_id
-        if not job_id:
-            print("Usage: cluster-run attach <job_id>", file=sys.stderr)
-            sys.exit(1)
-        headnode_url = discover_headnode_url()
-        if not headnode_url:
-            print("❌ Error: HEADNODE_URL could not be discovered. Please set HEADNODE_URL environment variable or configure .env.", file=sys.stderr)
-            sys.exit(1)
-        cluster_token = discover_cluster_token()
-        job_id = resolve_headnode_job_id(headnode_url, job_id, cluster_token=cluster_token)
-        print(f"📺 Attaching to local job {job_id[:12]} on {headnode_url}... (Ctrl+C to detach)")
-        try:
-            ret_code = stream_local_job_logs_and_wait(job_id, headnode_url, cluster_token)
+    elif args.command in ("attach", "resume"):
+        # Case 1: Explicit Headnode job_id (UUID/prefix) or --local mode
+        if args.local or has_explicit_headnode_job:
+            headnode_url = discover_headnode_url()
+            if not headnode_url:
+                print("❌ Error: HEADNODE_URL could not be discovered. Please set HEADNODE_URL environment variable or configure .env.", file=sys.stderr)
+                sys.exit(1)
+            cluster_token = discover_cluster_token()
+            job_id = args.job_id or (args.run_id if (args.run_id and not str(args.run_id).isdigit()) else None)
+            if not job_id:
+                local_state = read_run_state()
+                if local_state and local_state.get("is_local") and local_state.get("job_id"):
+                    job_id = local_state.get("job_id")
+                else:
+                    repo = get_repo_full_name()
+                    local_user = get_local_username()
+                    active_local = _find_active_local_jobs(headnode_url, repo=repo, username=local_user, cluster_token=cluster_token, timeout=5)
+                    if active_local:
+                        job_id = active_local[0].get("job_id")
+            if not job_id:
+                print("❌ No active local job found to attach to. Inspect with 'cluster-run --local jobs' or pass <job_id>.", file=sys.stderr)
+                sys.exit(1)
+            job_id = resolve_headnode_job_id(headnode_url, job_id, cluster_token=cluster_token)
+            ret_code = _attach_local_job(job_id, headnode_url, cluster_token)
             if ret_code != 0:
                 sys.exit(ret_code)
-        except KeyboardInterrupt:
-            print("\n🛑 Detached from job (job continues running on cluster).")
-            sys.exit(0)
+            return
+
+        # Case 2: GitOps / multi-PC attach outside VPN (via ppng.io live relay!)
+        check_gh_auth()
+        user = get_current_user()
+        selected_run = None
+
+        if args.run_id and str(args.run_id).isdigit():
+            res = subprocess.run(
+                ["gh", "run", "view", str(args.run_id), "--json", "databaseId,status,conclusion,headSha,headBranch,displayTitle,createdAt,url"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            if res.returncode != 0:
+                print(f"❌ Could not inspect run {args.run_id}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                sys.exit(1)
+            selected_run = json.loads(res.stdout)
+        else:
+            active_runs = _find_active_gha_runs(username=user)
+            if not active_runs:
+                # Check if a local resilient run already finished while we were away
+                local_state = read_run_state()
+                if local_state and local_state.get("resilient") and local_state.get("run_id"):
+                    print(f"ℹ️  Previous resilient run {local_state['run_id']} is no longer active; syncing any completed results...")
+                    fetch_cluster_results(local_state.get("branch") or f"cluster-draft/{user}", local_state.get("commit_sha"))
+                    clear_run_state()
+                    return
+                print("ℹ️  No active Cluster-CI run found for this repository. Use 'cluster-run jobs' to inspect recent runs.")
+                return
+
+            if len(active_runs) == 1 or not sys.stdin.isatty():
+                selected_run = active_runs[0]
+            else:
+                print("\n📋 Multiple active Cluster-CI runs found:")
+                for idx, r in enumerate(active_runs, 1):
+                    badge = _format_status_badge(r.get("status"))
+                    tag = "[resilient]" if _is_resilient_run(r, read_run_state()) else "standard"
+                    print(f"  {idx}. {badge:<15} {r.get('databaseId')} {tag:<11} {r.get('displayTitle', '')}")
+                try:
+                    raw_pick = input("Select run to attach [1] (default: 1): ").strip() or "1"
+                    pick_idx = int(raw_pick)
+                    selected_run = active_runs[pick_idx - 1]
+                except Exception:
+                    selected_run = active_runs[0]
+
+        ret_code = _attach_gha_run(selected_run, default_user=user, branch_override=args.branch)
+        if ret_code != 0:
+            sys.exit(ret_code)
 
     else:
         # Submit run
         skip_code = getattr(args, "skip_code_invalidation", False)
         priority = getattr(args, "priority", None)
+        resilient = getattr(args, "resilient", False)
         if args.local:
             try:
-                local_run(skip_code=skip_code, priority=priority)
+                local_run(skip_code=skip_code, priority=priority, resilient=resilient)
             finally:
                 cleanup()
         else:
             try:
-                shadow_run(skip_code=skip_code, priority=priority)
+                shadow_run(skip_code=skip_code, priority=priority, resilient=resilient)
             finally:
                 cleanup()
 

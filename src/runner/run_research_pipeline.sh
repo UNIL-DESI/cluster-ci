@@ -87,6 +87,11 @@ if [ -n "$COMMIT_PRIORITY" ]; then
     log_info "Detected [priority=${COMMIT_PRIORITY}] in commit message."
 fi
 
+# Detect commit message tag [resilient] injected by `cluster-run --resilient`
+if git log -1 --format=%B 2>/dev/null | grep -q "\[resilient\]"; then
+    log_info "Detected [resilient] in commit message (client detach-safe mode)."
+fi
+
 # Go to cluster-ci project root
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 BASE_DIR="$( cd "$( dirname "$SCRIPT_PATH" )/../.." >/dev/null 2>&1 && pwd )"
@@ -164,43 +169,31 @@ if [ "$CLUSTER_CI_MODE" != "executor" ]; then
     # TRAP: Prevent bash from exiting instantly on GitHub Action cancellation (SIGTERM)
     # This ensures the python script receives the signal and completes its graceful cancellation HTTP call.
     LOG_FILE="/tmp/cluster_job_${CALLER_COMMIT_SHA}.log"
-    STREAM_PIPE="/tmp/cluster_pipe_${CALLER_COMMIT_SHA}"
-    
-    rm -f "$LOG_FILE" "$STREAM_PIPE"
+    rm -f "$LOG_FILE"
     touch "$LOG_FILE"
-    mkfifo "$STREAM_PIPE"
+    chmod 600 "$LOG_FILE"
 
-    # Start curl reading from the pipe with connection timeout and keepalive
-    curl -s -X POST -H "Content-Type: text/plain" -T "$STREAM_PIPE" -N --connect-timeout 10 --keepalive-time 10 "https://ppng.io/cluster-ci-log-${CALLER_COMMIT_SHA}" >/dev/null 2>&1 &
-    CURL_PID=$!
-
-    # Start tail pushing logs to the pipe
-    tail -f "$LOG_FILE" > "$STREAM_PIPE" 2>/dev/null &
-    TAIL_PID=$!
-
-    # Start heartbeat pushing to the pipe
-    (
-        while true; do
-            sleep 10
-            echo "♥" 2>/dev/null || break
-        done
-    ) > "$STREAM_PIPE" 2>/dev/null &
-    HEARTBEAT_PID=$!
+    # Start multi-PC resilient ppng.io log relay (serves both legacy channel and on-demand
+    # control-channel sessions with exact byte-offset resume, outside VPN).
+    RELAY_PID=""
+    if [ -n "$CALLER_COMMIT_SHA" ]; then
+        python3 -u "$BASE_DIR/src/runner/log_stream_relay.py" \
+            --log-file "$LOG_FILE" \
+            --channel-id "$CALLER_COMMIT_SHA" >/dev/null 2>&1 &
+        RELAY_PID=$!
+    fi
 
     cleanup_delegation() {
         echo "Cleaning up delegation resources..."
-        for pid in "$TAIL_PID" "$HEARTBEAT_PID" "$CURL_PID"; do
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                kill "$pid" 2>/dev/null || true
-            fi
-        done
-        sleep 0.5
-        for pid in "$TAIL_PID" "$HEARTBEAT_PID" "$CURL_PID"; do
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                kill -9 "$pid" 2>/dev/null || true
-            fi
-        done
-        rm -f "$LOG_FILE" "$STREAM_PIPE" 2>/dev/null || true
+        if [ -n "$RELAY_PID" ] && kill -0 "$RELAY_PID" 2>/dev/null; then
+            kill "$RELAY_PID" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6; do
+                kill -0 "$RELAY_PID" 2>/dev/null || break
+                sleep 0.5
+            done
+            kill -9 "$RELAY_PID" 2>/dev/null || true
+        fi
+        rm -f "$LOG_FILE" 2>/dev/null || true
     }
     trap 'echo "🛑 Bash received termination signal. Waiting for python to gracefully cancel the job..."; cleanup_delegation' TERM INT EXIT
 
