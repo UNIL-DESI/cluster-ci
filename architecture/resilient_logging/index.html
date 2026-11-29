@@ -23,7 +23,7 @@
     
     
       
-        <title>Résilience du Streaming de Logs et Reconnexion Automatique - Cluster-CI</title>
+        <title>Résilience du Streaming de Logs Multi-PC et Reconnexion Automatique - Cluster-CI</title>
       
     
     
@@ -74,7 +74,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#resilience-du-streaming-de-logs-et-reconnexion-automatique" class="md-skip">
+        <a href="#resilience-du-streaming-de-logs-multi-pc-et-reconnexion-automatique" class="md-skip">
           Skip to content
         </a>
       
@@ -108,7 +108,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Résilience du Streaming de Logs et Reconnexion Automatique
+              Résilience du Streaming de Logs Multi-PC et Reconnexion Automatique
             
           </span>
         </div>
@@ -1106,10 +1106,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-architecture-du-pipeline-de-logs-ppngio" class="md-nav__link">
+  <a href="#1-pourquoi-github-actions-ne-suffit-pas-pour-les-logs-en-direct" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Architecture du Pipeline de Logs (ppng.io)
+        1. Pourquoi GitHub Actions ne suffit pas pour les logs en direct
       
     </span>
   </a>
@@ -1117,10 +1117,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-problematique-des-connexions-zombies" class="md-nav__link">
+  <a href="#2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Problématique des Connexions Zombies
+        2. Architecture du Relais Multi-PC (src/runner/log_stream_relay.py)
       
     </span>
   </a>
@@ -1128,63 +1128,13 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-strategie-de-resilience-mutuelle-serveurclient" class="md-nav__link">
+  <a href="#3-heartbeats-avec-offset-exact-et-watchdog-client-60-s" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Stratégie de Résilience Mutuelle (Serveur/Client)
+        3. Heartbeats avec Offset Exact et Watchdog Client (60 s)
       
     </span>
   </a>
-  
-    <nav class="md-nav" aria-label="3. Stratégie de Résilience Mutuelle (Serveur/Client)">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#a-serveur-worker-emission-de-heartbeats-et-timeout-post-de-securite" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        A. Serveur (Worker) — Émission de Heartbeats et Timeout POST de Sécurité
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#b-client-local-watchdog-et-filtrage-des-heartbeats" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        B. Client (Local) — Watchdog et Filtrage des Heartbeats
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#c-pourquoi-max-time-court-est-dangereux" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        C. Pourquoi --max-time court est dangereux
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#d-fenetre-temporelle-de-reconnexion-worst-case" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        D. Fenêtre Temporelle de Reconnexion (Worst-Case)
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1205,52 +1155,36 @@
 
 
 
-<h1 id="resilience-du-streaming-de-logs-et-reconnexion-automatique">Résilience du Streaming de Logs et Reconnexion Automatique</h1>
-<p>Ce document décrit le mécanisme de streaming de logs en direct depuis les workers distants du cluster vers le terminal local du chercheur, avec une tolérance élevée aux instabilités réseau et une reconnexion automatique.</p>
-<h2 id="1-architecture-du-pipeline-de-logs-ppngio">1. Architecture du Pipeline de Logs (ppng.io)</h2>
-<p>La transmission de logs utilise un relais HTTP public unidirectionnel (<code>ppng.io</code>).
-- <strong>Serveur (Worker Cluster)</strong> : Écrit les logs d'exécution de la pipeline DVC dans un fichier temporaire et envoie les nouvelles lignes en continu vers <code>ppng.io/&lt;channel_id&gt;</code> via une commande <code>curl -X POST</code>.
-- <strong>Client (Machine Locale)</strong> : Effectue une requête <code>curl -X GET</code> sur <code>ppng.io/&lt;channel_id&gt;</code> pour recevoir et afficher le flux de logs ligne par ligne dans la console.</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[Worker Exec] ---&gt; [Log File] ---&gt; [curl POST] ---&gt; [ppng.io] ---&gt; [curl GET] ---&gt; [Terminal Chercheur]
+<h1 id="resilience-du-streaming-de-logs-multi-pc-et-reconnexion-automatique">Résilience du Streaming de Logs Multi-PC et Reconnexion Automatique</h1>
+<p>Ce document décrit le mécanisme de streaming de logs en direct depuis les workers distants du cluster vers un ou plusieurs terminaux chercheurs <strong>hors VPN</strong>, avec tolérance aux coupures réseau, reprise depuis un autre PC et garantie zéro-fuite en mode <code>--local</code>.</p>
+<h2 id="1-pourquoi-github-actions-ne-suffit-pas-pour-les-logs-en-direct">1. Pourquoi GitHub Actions ne suffit pas pour les logs en direct</h2>
+<p>GitHub Actions (<code>gh run view --log</code>) ne publie les logs d'un job <strong>qu'une fois l'exécution complètement terminée</strong>. Un job long ou bloqué reste donc totalement aveugle via GitHub tant qu'il tourne. Cluster-CI conserve et fait évoluer son <strong>tunnel secondaire <code>ppng.io</code></strong> pour les runs GitOps (hors VPN), tandis que les runs <code>--local</code> lisent exclusivement <code>GET /job_logs/&lt;job_id&gt;?offset=</code> sur le Headnode local (zéro trafic externe ni <code>ppng.io</code>).</p>
+<h2 id="2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy">2. Architecture du Relais Multi-PC (<code>src/runner/log_stream_relay.py</code>)</h2>
+<p>En mode délégation GHA (<code>src/runner/run_research_pipeline.sh</code>), <code>submit_job.py</code> écrit en continu sa sortie dans un fichier temporaire <code>/tmp/cluster_job_${CALLER_COMMIT_SHA}.log</code> (via <code>tee</code>), tandis que le démon Python stdlib <strong><code>src/runner/log_stream_relay.py</code></strong> expose deux canaux HTTPS complémentaires sur <code>ppng.io</code> :</p>
+<ol>
+<li><strong>Canal de contrôle multi-PC (<code>cluster-ci-ctl-&lt;sha&gt;</code>) — Reprise instantanée &amp; multi-terminaux</strong> :</li>
+<li>Le relais écoute en boucle <code>GET https://ppng.io/cluster-ci-ctl-&lt;sha&gt;</code> (<code>--max-time 60</code>).</li>
+<li>Lorsqu'un client (<code>cluster-run</code>, <code>cluster-run --resilient</code>, <code>cluster-run attach</code> ou <code>cluster-run jobs</code>) démarre, se reconnecte ou attache depuis un <strong>autre PC hors VPN</strong>, il génère un identifiant éphémère <code>&lt;sid&gt;</code> et envoie un <code>POST</code> JSON <code>{"session": "&lt;sid&gt;", "offset": &lt;octets&gt;}</code>.</li>
+<li>Le relais lance immédiatement un thread dédié qui streame le fichier de logs depuis <code>offset</code> (en préservant les 4 premiers Ko d'en-tête avec le <code>job_id</code> puis les derniers 512 Ko si le log dépasse 2 Mo) vers <strong><code>POST https://ppng.io/cluster-ci-log-&lt;sha&gt;-&lt;sid&gt;</code></strong>.</li>
+<li>Plusieurs PC peuvent suivre le même run <strong>simultanément</strong>, et un crash/changement de Wi-Fi sur le PC A ne bloque jamais le PC B (zéro verrouillage par socket TCP zombie).</li>
+<li><strong>Canal primaire rétrocompatible (<code>cluster-ci-log-&lt;sha&gt;</code>)</strong> :</li>
+<li>Maintenu en parallèle dans une boucle qui redémarre proprement à chaque déconnexion client (~0,6 s après fermeture du <code>GET</code>), assurant une compatibilité descendante totale avec les anciens clients <code>cluster-run</code>.</li>
+</ol>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[submit_job.py] ---&gt; [LOG_FILE] ---&gt; [log_stream_relay.py]
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>                                        ├── GET /cluster-ci-ctl-&lt;sha&gt;  &lt;--- POST {session, offset} (PC A / PC B)
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>                                        │     └── POST /cluster-ci-log-&lt;sha&gt;-&lt;sid&gt; ---&gt; GET (PC A / PC B, live + ♥ &lt;offset&gt;)
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>                                        └── POST /cluster-ci-log-&lt;sha&gt; (boucle rétrocompatible) ---&gt; GET (ancien client)
 </span></code></pre></div>
-<h2 id="2-problematique-des-connexions-zombies">2. Problématique des Connexions Zombies</h2>
-<p><code>ppng.io</code> est un relais HTTP simple et sans état. Il couple de manière stricte une requête <code>POST</code> active avec une requête <code>GET</code> active.
-Si la connexion réseau du client flanche temporairement :
-1. Le client coupe sa connexion <code>GET</code> locale.
-2. Le serveur (sur le cluster) n'est pas immédiatement notifié. Sa commande <code>curl POST</code> reste active en tant que connexion TCP zombie (le keepalive du noyau Linux peut maintenir la socket ouverte jusqu'à 13 minutes).
-3. Le client tente de se reconnecter en ouvrant un nouveau <code>GET</code>.
-4. <code>ppng.io</code> bloque le nouveau <code>GET</code> indéfiniment car il considère qu'il y a déjà un <code>POST</code> actif appairé avec un ancien canal mort.
-5. Résultat : Le streaming de logs se fige de manière permanente et ne se reconnecte jamais spontanément, même lorsque le réseau revient.</p>
-<h2 id="3-strategie-de-resilience-mutuelle-serveurclient">3. Stratégie de Résilience Mutuelle (Serveur/Client)</h2>
-<p>Pour résoudre ce problème de manière structurelle sans dépendance à SSH ou aux APIs GitHub, un protocole de heartbeat + watchdog a été implémenté.</p>
-<h3 id="a-serveur-worker-emission-de-heartbeats-et-timeout-post-de-securite">A. Serveur (Worker) — Émission de Heartbeats et Timeout POST de Sécurité</h3>
-<p>Fichiers concernés : <code>src/runner/run_research_pipeline.sh</code></p>
-<ol>
-<li><strong>Heartbeat <code>♥</code></strong> : Un sous-processus daemon vérifie toutes les 10 secondes si le fichier de logs a grossi. Si aucune écriture n'a eu lieu, il injecte un caractère spécial heartbeat (<code>♥\n</code>) dans le flux de logs. Cela force un transfert de données actif sur la socket HTTP et évite l'inactivité.</li>
-<li><strong>Timeout de sécurité POST <code>--max-time 300</code></strong> : La commande <code>curl -T</code> d'envoi du serveur est configurée pour expirer après <strong>5 minutes</strong>. Ce timeout ne devrait <strong>jamais</strong> se déclencher en fonctionnement normal (les heartbeats maintiennent le canal actif). Il existe uniquement comme filet de sécurité pour libérer le canal ppng.io si un POST TCP zombie persiste après un crash client.</li>
-</ol>
-<h3 id="b-client-local-watchdog-et-filtrage-des-heartbeats">B. Client (Local) — Watchdog et Filtrage des Heartbeats</h3>
-<p>Fichiers concernés : <code>src/cluster/cluster_run.py</code></p>
-<ol>
-<li><strong>Filtrage des Heartbeats</strong> : Le client intercepte le caractère <code>♥</code> du flux de logs. Il ne l'affiche pas dans la console et ne l'enregistre pas dans les fichiers de logs locaux pour garder des logs propres. Cependant, la réception du heartbeat remet à zéro l'horloge d'activité réseau du watchdog.</li>
-<li><strong>Watchdog souverain de 60s</strong> : Un thread de surveillance (Watchdog) s'exécute localement. Si aucune donnée (y compris les heartbeats) n'est reçue pendant plus de 60 secondes :</li>
-<li>Le client considère la connexion comme réellement coupée (6+ heartbeats manqués).</li>
-<li>Il termine proprement le processus <code>curl</code> en cours (avec drainage complet via <code>wait</code> et <code>join</code> du thread de lecture).</li>
-<li>Il réinitie une nouvelle connexion <code>GET</code>.</li>
-<li><strong>Détection du curl mort</strong> : Si le processus curl se termine de manière inattendue (code retour, fermeture de connexion par ppng.io), le client vérifie si le run GHA est toujours actif avant de tenter une reconnexion avec un exponential backoff.</li>
-</ol>
-<h3 id="c-pourquoi-max-time-court-est-dangereux">C. Pourquoi <code>--max-time</code> court est dangereux</h3>
-<p>L'approche initiale utilisait <code>--max-time 30</code> pour forcer un recyclage rapide du POST. Cela s'est avéré catastrophique car :
-- Chaque recyclage de POST cause une déconnexion visible côté client
-- Le client interprète chaque déconnexion comme une instabilité réseau et augmente son délai de reconnexion (exponential backoff)
-- Le replay complet du fichier de logs (<code>tail -c +1</code>) à chaque recyclage consomme une partie du budget temps du nouveau cycle
-- Sur un réseau parfaitement stable, le streaming se brise de manière paradoxale</p>
-<h3 id="d-fenetre-temporelle-de-reconnexion-worst-case">D. Fenêtre Temporelle de Reconnexion (Worst-Case)</h3>
-<p>En cas de coupure réseau <strong>réelle</strong> suivie d'un retour à la normale :
-- Le client détecte la perte de heartbeat après <strong>60 secondes</strong> maximum
-- Le serveur libère le canal POST zombie après <strong>5 minutes</strong> maximum (via <code>--max-time 300</code>)
-- La reconnexion effective est bornée à <strong>~5 minutes</strong> dans le pire cas (zombie TCP)</p>
-<p>Sur un réseau stable, <strong>aucune reconnexion ne devrait jamais avoir lieu</strong> — les heartbeats maintiennent le canal actif indéfiniment.</p>
+<h2 id="3-heartbeats-avec-offset-exact-et-watchdog-client-60-s">3. Heartbeats avec Offset Exact et Watchdog Client (60 s)</h2>
+<ul>
+<li><strong>Serveur (<code>log_stream_relay.py</code>)</strong> :</li>
+<li>Émet un marqueur <code>♥ &lt;byte_offset&gt;\n</code> dès la fin du rattrapage initial puis toutes les 10 secondes d'inactivité (sans jamais polluer <code>LOG_FILE</code>).</li>
+<li>Sur <code>SIGTERM</code> en fin de job, draine intégralement les derniers octets écrits dans <code>LOG_FILE</code> vers tous les clients connectés (jusqu'à 2,5 s) avant fermeture, évitant toute troncature des dernières lignes.</li>
+<li><strong>Client (<code>src/cluster/cluster_run.py</code>)</strong> :</li>
+<li>Filtre silencieusement <code>♥</code> et <code>♥ &lt;byte_offset&gt;</code>, mémorise <code>server_byte_offset</code>, et réinitialise son horloge d'activité.</li>
+<li><strong>Watchdog 60 s</strong> : si aucune donnée ni heartbeat n'arrive pendant 60 s une fois connecté (coupure Wi-Fi silencieuse, mise en veille/réveil d'ordinateur portable), le client termine le <code>curl</code> figé et négocie instantanément une nouvelle session sur <code>cluster-ci-ctl-&lt;sha&gt;</code> en passant <code>offset = server_byte_offset</code>, reprenant au point exact avec déduplication fine des éventuelles dernières lignes.</li>
+<li>Si le serveur tourne encore sur une ancienne version sans <code>log_stream_relay.py</code>, le handshake <code>ctl</code> expire proprement (8 s) et bascule automatiquement sur le canal hérité <code>cluster-ci-log-&lt;sha&gt;</code>.</li>
+</ul>
 
 
 
