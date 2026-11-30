@@ -724,17 +724,22 @@ def clear_run_state():
     except Exception:
         pass
 
-def update_run_state_job_id(job_id):
-    """Update job_id inside the active run state file."""
+def update_run_state_fields(**fields):
+    """Update arbitrary fields inside the active run state file."""
     try:
         if os.path.exists(STATE_FILE):
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 state = json.load(f)
-            state["job_id"] = job_id
+            state.update(fields)
             with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump(state, f)
     except Exception:
         pass
+
+
+def update_run_state_job_id(job_id):
+    """Update job_id inside the active run state file."""
+    update_run_state_fields(job_id=job_id)
 
 def _terminate_active_stream_proc():
     """Terminate any active local curl log-stream process cleanly."""
@@ -927,17 +932,33 @@ def recover_orphaned_run():
                     fetch_local_results(orphan_job_id, orphan_headnode_url, orphan_cluster_token)
                     clear_run_state()
             elif orphan_run_id:
-                try:
-                    res = subprocess.run(
-                        ["gh", "run", "view", str(orphan_run_id), "--json", "status,conclusion"],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-                    )
-                    if res.returncode == 0:
-                        info = json.loads(res.stdout)
-                        if info.get("status") == "completed":
-                            finished = True
-                except Exception:
-                    pass
+                if state.get("gha_detached"):
+                    if orphan_job_id and orphan_headnode_url:
+                        try:
+                            req = urllib.request.Request(f"{orphan_headnode_url.rstrip('/')}/job_status/{orphan_job_id}")
+                            if orphan_cluster_token:
+                                req.add_header("Authorization", f"Bearer {orphan_cluster_token}")
+                            with cluster_urlopen(req, timeout=3) as resp:
+                                jdata = json.loads(resp.read().decode("utf-8"))
+                                if jdata.get("status") in ("completed", "failed"):
+                                    finished = True
+                        except urllib.error.HTTPError as e:
+                            if e.code == 404:
+                                finished = True
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        res = subprocess.run(
+                            ["gh", "run", "view", str(orphan_run_id), "--json", "status,conclusion"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                        )
+                        if res.returncode == 0:
+                            info = json.loads(res.stdout)
+                            if info.get("status") == "completed":
+                                finished = True
+                    except Exception:
+                        pass
                 if finished:
                     print(f"📥 Previous resilient run ({orphan_run_id}) already completed; syncing results...")
                     fetch_cluster_results(orphan_branch, orphan_sha, silent_if_no_changes=True)
@@ -1190,6 +1211,9 @@ def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_inte
         last_synced_sha = commit_sha
         last_gha_poll_time = 0.0
         last_nodes_summary = None
+        gha_detached = bool((read_run_state() or {}).get("gha_detached"))
+        GHA_DETACHED_MARKER = "[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER"
+        JOB_TERMINAL_RE = re.compile(r"\[CLUSTER-CI\]\s+JOB_TERMINAL\s+status=(completed|failed)\s+exit_code=(-?\d+)")
 
         while True:
             # Periodic intermediate synchronization (every 10s) once live stream is active
@@ -1260,6 +1284,32 @@ def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_inte
                     if m:
                         extracted_job_id = m.group(1)
                         update_run_state_job_id(extracted_job_id)
+
+                # Detect GHA timeout handoff to Headnode detached relay (unlimited extra_low / >24h low)
+                if GHA_DETACHED_MARKER in line_stripped and not gha_detached:
+                    gha_detached = True
+                    server_byte_offset = 0
+                    update_run_state_fields(gha_detached=True)
+                    m_det = re.search(r"job_id=([a-f0-9\-]+)", line_stripped, re.IGNORECASE)
+                    if m_det:
+                        update_run_state_job_id(m_det.group(1))
+
+                # Detect terminal job status emitted by Headnode detached log relay (works off VPN)
+                term_match = JOB_TERMINAL_RE.search(line_stripped)
+                if term_match:
+                    term_status = term_match.group(1)
+                    term_code = int(term_match.group(2))
+                    stop_connecting.set()
+                    _terminate_active_stream_proc()
+                    if term_status == "completed" or term_code == 0:
+                        print("\n✅ Cluster-CI run completed successfully!")
+                        close_log_redirection()
+                        print_log_summary()
+                        return 0
+                    print(f"\n❌ [ERROR] Execution completed with status: {term_status} (Exit code: {term_code})")
+                    close_log_redirection()
+                    print_log_summary()
+                    return term_code if term_code != 0 else 1
 
                 last_gha_poll_time = now
             except queue.Empty:
@@ -1391,52 +1441,67 @@ def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_inte
                         except Exception:
                             pass
 
-                    # GHA status check (works everywhere without VPN)
-                    try:
-                        res = subprocess.run(
-                            ["gh", "run", "view", str(run_id), "--json", "status,conclusion,url"],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-                        )
-                        if res.returncode == 0:
-                            info = json.loads(res.stdout)
-                            status = info.get("status")
-                            conclusion = info.get("conclusion")
-                            url = info.get("url", "URL non disponible")
-                            gha_status_label = status
-                            if status == "completed" or conclusion:
-                                gha_completed = True
-                                drain_deadline = time.time() + 5
-                                while time.time() < drain_deadline:
-                                    try:
-                                        line = q.get(timeout=0.2)
-                                        line_stripped = line.rstrip('\r\n')
-                                        if line_stripped and "has been established already" not in line_stripped and not HEARTBEAT_RE.match(line_stripped.strip()):
-                                            print_line(line_stripped, force=True)
-                                    except queue.Empty:
-                                        break
-                                stop_connecting.set()
-                                _terminate_active_stream_proc()
-                                if conclusion == "success":
-                                    print("\n✅ Cluster-CI run completed successfully!")
-                                    close_log_redirection()
-                                    print_log_summary()
-                                    return 0
-                                elif conclusion == "cancelled":
-                                    print("\n⚠️ [ERROR] Execution was cancelled.")
-                                    print("❓ WHY: Common reasons (new command launched cancelling the previous one, timeout, or manual cancellation).")
-                                    print(f"🔧 HOW TO RESOLVE: Check remote logs: {url}")
-                                    close_log_redirection()
-                                    print_log_summary()
-                                    return 1
-                                else:
-                                    print(f"\n❌ [ERROR] Execution completed with status: {conclusion or 'failed'}")
-                                    print("❓ WHY: An error occurred during execution (dependency issue, error in code, or infrastructure failure).")
-                                    print(f"🔧 HOW TO RESOLVE: Check remote logs to see the full error trace: {url}")
-                                    close_log_redirection()
-                                    print_log_summary()
-                                    return 1
-                    except Exception:
-                        pass
+                    # GHA status check (works everywhere without VPN; skipped once handed off to Headnode relay)
+                    if not gha_detached:
+                        try:
+                            res = subprocess.run(
+                                ["gh", "run", "view", str(run_id), "--json", "status,conclusion,url"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                            )
+                            if res.returncode == 0:
+                                info = json.loads(res.stdout)
+                                status = info.get("status")
+                                conclusion = info.get("conclusion")
+                                url = info.get("url", "URL non disponible")
+                                gha_status_label = status
+                                if status == "completed" or conclusion:
+                                    drain_deadline = time.time() + 5
+                                    while time.time() < drain_deadline:
+                                        try:
+                                            line = q.get(timeout=0.2)
+                                            line_stripped = line.rstrip('\r\n')
+                                            if line_stripped and "has been established already" not in line_stripped and not HEARTBEAT_RE.match(line_stripped.strip()):
+                                                print_line(line_stripped, force=True)
+                                                if GHA_DETACHED_MARKER in line_stripped:
+                                                    gha_detached = True
+                                                    server_byte_offset = 0
+                                                    update_run_state_fields(gha_detached=True)
+                                                    m_det = re.search(r"job_id=([a-f0-9\-]+)", line_stripped, re.IGNORECASE)
+                                                    if m_det:
+                                                        update_run_state_job_id(m_det.group(1))
+                                        except queue.Empty:
+                                            break
+                                    if gha_detached:
+                                        # GHA exited cleanly after handing off live log relay to Headnode; keep streaming!
+                                        _terminate_active_stream_proc()
+                                        stream_active[0] = False
+                                        reconnect_attempts = 0
+                                        last_reconnect_time = 0.0
+                                    else:
+                                        gha_completed = True
+                                        stop_connecting.set()
+                                        _terminate_active_stream_proc()
+                                        if conclusion == "success":
+                                            print("\n✅ Cluster-CI run completed successfully!")
+                                            close_log_redirection()
+                                            print_log_summary()
+                                            return 0
+                                        elif conclusion == "cancelled":
+                                            print("\n⚠️ [ERROR] Execution was cancelled.")
+                                            print("❓ WHY: Common reasons (new command launched cancelling the previous one, timeout, or manual cancellation).")
+                                            print(f"🔧 HOW TO RESOLVE: Check remote logs: {url}")
+                                            close_log_redirection()
+                                            print_log_summary()
+                                            return 1
+                                        else:
+                                            print(f"\n❌ [ERROR] Execution completed with status: {conclusion or 'failed'}")
+                                            print("❓ WHY: An error occurred during execution (dependency issue, error in code, or infrastructure failure).")
+                                            print(f"🔧 HOW TO RESOLVE: Check remote logs to see the full error trace: {url}")
+                                            close_log_redirection()
+                                            print_log_summary()
+                                            return 1
+                        except Exception:
+                            pass
 
                     if not received_data:
                         status_msg = f"⏳ Waiting for live log tunnel (Run {run_id}, GHA status: {gha_status_label or 'pending'})..."
@@ -2067,7 +2132,7 @@ def package_local_source(project_dir="."):
         raise
 
 
-def parse_cluster_ci_config(project_dir="."):
+def parse_cluster_ci_config(project_dir=".", priority_override=None):
     """Parse workspace .cluster-ci file for RAM, VRAM, MAX_RUNTIME_HOURS, EXPOSED_PORT, CUSTOM_WEB_APP, ALLOWED_WORKERS."""
     ci_file = os.path.join(project_dir, ".cluster-ci")
     content = ""
@@ -2077,6 +2142,25 @@ def parse_cluster_ci_config(project_dir="."):
                 content = f.read()
         except Exception as e:
             print(f"⚠️  Could not read .cluster-ci file: {e}", file=sys.stderr)
+
+    # Parse PRIORITY / DEFAULT_PRIORITY first so MAX_RUNTIME_HOURS validation uses effective priority
+    priority_req = "normal"
+    if priority_override is not None:
+        raw_p = str(priority_override).strip().lower()
+        if raw_p in ("high", "normal", "low", "extra_low"):
+            priority_req = raw_p
+        else:
+            print(f"❌ Error: Invalid priority '{priority_override}'. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
+            sys.exit(1)
+    else:
+        prio_match = re.search(r'^\s*(?:DEFAULT_PRIORITY|PRIORITY)\s*=\s*(.+)', content, re.MULTILINE)
+        if prio_match:
+            raw_p = prio_match.group(1).split("#")[0].strip().strip('"\'').lower()
+            if raw_p in ("high", "normal", "low", "extra_low"):
+                priority_req = raw_p
+            else:
+                print(f"❌ Error: Invalid PRIORITY in .cluster-ci: {raw_p}. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
+                sys.exit(1)
 
     # Parse RAM
     ram_req = DEFAULT_RAM_GB
@@ -2088,15 +2172,30 @@ def parse_cluster_ci_config(project_dir="."):
         if match_ram:
             ram_req = float(match_ram.group(1))
 
-    # Parse MAX_RUNTIME_HOURS (Fail-Fast)
-    runtime_match = re.search(r'MAX_RUNTIME_HOURS\s*=\s*(\d+(?:\.\d+)?)', content)
-    if not runtime_match:
-        print("❌ Error: MAX_RUNTIME_HOURS is missing in .cluster-ci. This parameter is mandatory (max 24h).", file=sys.stderr)
-        sys.exit(1)
-
-    max_runtime = float(runtime_match.group(1))
-    if max_runtime <= 0 or max_runtime > 24:
-        print(f"❌ Error: MAX_RUNTIME_HOURS must be between 0 and 24 hours (found: {max_runtime}).", file=sys.stderr)
+    # Parse MAX_RUNTIME_HOURS (optional: defaults to 24h for high/normal, 48h for low, unlimited for extra_low)
+    runtime_match = re.search(r'^\s*MAX_RUNTIME_HOURS\s*=\s*([^\s#]+)', content, re.MULTILINE)
+    raw_runtime = runtime_match.group(1) if runtime_match else None
+    try:
+        from src.config.defaults import resolve_max_runtime_hours
+    except ImportError:
+        def resolve_max_runtime_hours(raw_val, prio="normal"):
+            limits = {"high": 24.0, "normal": 24.0, "low": 48.0, "extra_low": None}
+            lim = limits.get(prio, 24.0)
+            if raw_val is None or not str(raw_val).strip():
+                return lim
+            tok = str(raw_val).strip().strip('"\'').lower()
+            if tok in ("unlimited", "none", "inf", "infinite", "0", "0.0"):
+                if lim is None:
+                    return None
+                raise ValueError(f"Unlimited MAX_RUNTIME_HOURS is only allowed for 'extra_low' priority (max {lim:g}h for '{prio}').")
+            val = float(tok)
+            if val <= 0 or (lim is not None and val > lim):
+                raise ValueError(f"MAX_RUNTIME_HOURS={val:g}h exceeds limit for priority '{prio}' ({lim}h).")
+            return val
+    try:
+        max_runtime = resolve_max_runtime_hours(raw_runtime, priority_req)
+    except ValueError as exc:
+        print(f"❌ Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
     # Parse EXPOSED_PORT
@@ -2152,17 +2251,6 @@ def parse_cluster_ci_config(project_dir="."):
         parallel_stages = True
     else:
         parallel_stages = os.path.isfile(os.path.join(project_dir, "dvc.yaml"))
-
-    # Parse PRIORITY / DEFAULT_PRIORITY
-    priority_req = "normal"
-    prio_match = re.search(r'^\s*(?:DEFAULT_PRIORITY|PRIORITY)\s*=\s*(.+)', content, re.MULTILINE)
-    if prio_match:
-        raw_p = prio_match.group(1).split("#")[0].strip().strip('"\'').lower()
-        if raw_p in ("high", "normal", "low", "extra_low"):
-            priority_req = raw_p
-        else:
-            print(f"❌ Error: Invalid PRIORITY in .cluster-ci: {raw_p}. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
-            sys.exit(1)
 
     return {
         "ram_required_gb": ram_req,
@@ -2566,7 +2654,7 @@ def local_run(skip_code: bool = False, priority: str = None, resilient: bool = F
 
     cluster_token = discover_cluster_token()
 
-    config = parse_cluster_ci_config(".")
+    config = parse_cluster_ci_config(".", priority_override=priority)
     repo = get_repo_full_name()
     username = get_local_username()
     BRANCH = f"local-draft/{username}"

@@ -21,38 +21,49 @@ def node_archive_path(source, node):
     return Path(source).parent / 'nodes' / (hashlib.sha256(node.encode()).hexdigest() + '.zip')
 
 
-def declared_node_outputs(repo_dir, node):
+def declared_node_outputs(repo_dir, node, *, persist_only=False):
     from src.scheduler.artifact_registry import get_dag_stage_outputs
     exact, directories, _ = get_dag_stage_outputs(repo_dir=str(repo_dir))
-    return sorted({p for p, info in {**exact, **directories}.items() if info.get('stage') == node})
+    return sorted({
+        p for p, info in {**exact, **directories}.items()
+        if info.get('stage') == node and (not persist_only or bool(info.get('persist')))
+    })
 
 
-def save_node_archive(repo_dir, node, destination):
+def save_node_archive(repo_dir, node, destination, *, persist_only=False):
     """Atomically retain declared outputs, including unfinished checkpoints."""
     from src.runner.dvc_git_helper import _safe_workspace_path
     import yaml
     root, destination = Path(repo_dir), Path(destination)
+    outputs = declared_node_outputs(root, node, persist_only=persist_only)
+    if persist_only and not outputs:
+        return None
+    collected = []
+    for relative in outputs:
+        source = _safe_workspace_path(root, relative)
+        if source is None or Path(relative).parts[0] in ('.dvc', '.cluster-ci-local'):
+            raise ValueError('Unsafe stage output')
+        files = [source] if source.is_file() else sorted(source.rglob('*')) if source.is_dir() else []
+        for file in files:
+            if file.is_symlink():
+                raise ValueError('Symlinked stage outputs are not supported')
+            if file.is_file():
+                collected.append((file, file.relative_to(root.resolve()).as_posix()))
+    if persist_only and not collected:
+        return None
     destination.parent.mkdir(parents=True, exist_ok=True)
-    outputs = declared_node_outputs(root, node)
     fd, temporary = tempfile.mkstemp(prefix='node-', suffix='.zip', dir=destination.parent)
     os.close(fd)
     try:
         with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-            lock = yaml.safe_load((root / 'dvc.lock').read_text()) if (root / 'dvc.lock').exists() else {}
-            lock = lock or {}
-            stage = (lock.get('stages') or {}).get(node)
-            archive.writestr('dvc.lock', yaml.safe_dump({'schema': lock.get('schema', '2.0'),
-                                                        'stages': {node: stage} if stage else {}}))
-            for relative in outputs:
-                source = _safe_workspace_path(root, relative)
-                if source is None or Path(relative).parts[0] in ('.dvc', '.cluster-ci-local'):
-                    raise ValueError('Unsafe local stage output')
-                files = [source] if source.is_file() else sorted(source.rglob('*')) if source.is_dir() else []
-                for file in files:
-                    if file.is_symlink():
-                        raise ValueError('Symlinked local stage outputs are not supported')
-                    if file.is_file():
-                        archive.write(file, file.relative_to(root.resolve()).as_posix())
+            if not persist_only:
+                lock = yaml.safe_load((root / 'dvc.lock').read_text()) if (root / 'dvc.lock').exists() else {}
+                lock = lock or {}
+                stage = (lock.get('stages') or {}).get(node)
+                archive.writestr('dvc.lock', yaml.safe_dump({'schema': lock.get('schema', '2.0'),
+                                                            'stages': {node: stage} if stage else {}}))
+            for file, arcname in collected:
+                archive.write(file, arcname)
         with open(temporary, 'rb') as handle:
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
@@ -62,22 +73,24 @@ def save_node_archive(repo_dir, node, destination):
     return destination
 
 
-def restore_node_archive(repo_dir, node, path):
+def restore_node_archive(repo_dir, node, path, *, persist_only=False):
     """Restore only this node's declared outputs and merge only its lock entry."""
     from src.runner.dvc_git_helper import _safe_workspace_path
     import yaml
     root = Path(repo_dir)
-    outputs = declared_node_outputs(root, node)
+    outputs = declared_node_outputs(root, node, persist_only=persist_only)
     with zipfile.ZipFile(path) as archive:
+        has_lock = False
         for member in archive.infolist():
             name = member.filename
             if name == 'dvc.lock':
+                has_lock = True
                 continue
             if (not any(name == p or name.startswith(p.rstrip('/') + '/') for p in outputs)
                     or _safe_workspace_path(root, name) is None
                     or (member.external_attr >> 16) & 0o170000 == 0o120000):
-                raise ValueError('Unexpected local node archive member')
-        update = yaml.safe_load(archive.read('dvc.lock')) or {}
+                raise ValueError('Unexpected node archive member')
+        update = yaml.safe_load(archive.read('dvc.lock')) or {} if has_lock else {}
         if set(update.get('stages') or {}) - {node}:
             raise ValueError('Node archive contains unrelated lock entries')
         for member in archive.infolist():
@@ -87,18 +100,88 @@ def restore_node_archive(repo_dir, node, path):
             destination.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(member) as source, destination.open('wb') as target:
                 shutil.copyfileobj(source, target, 1024 * 1024)
-        lock_path = root / 'dvc.lock'
-        lock = yaml.safe_load(lock_path.read_text()) if lock_path.exists() else {}
-        lock = lock or {'schema': '2.0', 'stages': {}}
-        lock.setdefault('stages', {}).update(update.get('stages') or {})
-        lock_path.write_text(yaml.safe_dump(lock))
+        if not persist_only and has_lock:
+            lock_path = root / 'dvc.lock'
+            lock = yaml.safe_load(lock_path.read_text()) if lock_path.exists() else {}
+            lock = lock or {'schema': '2.0', 'stages': {}}
+            lock.setdefault('stages', {}).update(update.get('stages') or {})
+            lock_path.write_text(yaml.safe_dump(lock))
 
 
-def upload_node_archive(path, job_id, node, headnode_url, token):
+def upload_node_archive(path, job_id, node, headnode_url, token, *, purpose='node_results'):
     from src.runner.dvc_git_helper import _upload_file_in_chunks
     if not headnode_url or not token:
-        raise RuntimeError('Authenticated cluster destination is required for local node results')
-    return _upload_file_in_chunks(path, headnode_url, 'node_results', token, job_id, node_name=node)
+        raise RuntimeError('Authenticated cluster destination is required for node checkpoint transfer')
+    return _upload_file_in_chunks(path, headnode_url, purpose, token, job_id, node_name=node)
+
+
+def preempt_checkpoint_root(job_id):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', str(job_id)):
+        raise ValueError('Invalid job identity for preemption checkpoint')
+    return Path(tempfile.gettempdir()) / 'cluster-ci-preempt' / str(job_id)
+
+
+def preempt_record_path(job_id, runner_id):
+    return preempt_checkpoint_root(job_id) / ('runner-' + hashlib.sha256(str(runner_id).encode()).hexdigest() + '.json')
+
+
+def preserve_preempt_checkpoint(record_path, headnode_url, token):
+    """Archive and upload persist:true stage checkpoints to Headnode LAN on GitOps preemption."""
+    record_path = Path(record_path)
+    if not record_path.exists():
+        return False
+    with file_lock(str(record_path) + '.lock'):
+        if not record_path.exists():
+            return False
+        data = json.loads(record_path.read_text())
+        workspace = Path(data['workspace'])
+        if not workspace.exists():
+            record_path.unlink(missing_ok=True)
+            return False
+        archive_path = record_path.with_suffix('.zip')
+        saved = save_node_archive(workspace, data['node'], archive_path, persist_only=True)
+        if saved is None:
+            record_path.unlink(missing_ok=True)
+            return False
+        try:
+            upload_node_archive(
+                saved, data['job_id'], data['node'], headnode_url, token,
+                purpose='preempt_checkpoint',
+            )
+        finally:
+            archive_path.unlink(missing_ok=True)
+        record_path.unlink(missing_ok=True)
+        return True
+
+
+def restore_preempt_checkpoint(repo_dir, job_id, node, headnode_url, token):
+    """Restore previously saved persist:true checkpoints from Headnode before resuming a GitOps stage."""
+    if not declared_node_outputs(repo_dir, node, persist_only=True):
+        return False
+    if not headnode_url or not token:
+        return False
+    from src.runner.cluster_http import cluster_urlopen
+    url = headnode_url.rstrip('/') + '/api/jobs/' + urllib.parse.quote(job_id, safe='')
+    url += '/preempt_checkpoints/' + urllib.parse.quote(node, safe='')
+    request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+    cache_dir = preempt_checkpoint_root(job_id)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='restore-', suffix='.zip', dir=cache_dir)
+    os.close(fd)
+    try:
+        try:
+            with cluster_urlopen(request, timeout=120) as response:
+                with open(temporary, 'wb') as target:
+                    shutil.copyfileobj(response, target, 1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return False
+            raise
+        restore_node_archive(repo_dir, node, temporary, persist_only=True)
+        return True
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def restore_remote_node(repo_dir, source_dir, job_id, node, headnode_url, token):

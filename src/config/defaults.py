@@ -45,7 +45,69 @@ DEFAULT_VRAM_GB: float = float(DEFAULT_RESOURCES["vram_gb"])
 DEFAULT_STORAGE_GB: float = float(DEFAULT_RESOURCES["storage_gb"])
 DEFAULT_SCHEDULING_PRIORITY: str = str(DEFAULT_RESOURCES["priority"])
 VALID_SCHEDULING_PRIORITIES = ("high", "normal", "low", "extra_low")
+PRIORITY_MAX_RUNTIME_LIMITS_HOURS: Dict[str, Optional[float]] = {
+    "high": 24.0,
+    "normal": 24.0,
+    "low": 48.0,
+    "extra_low": None,  # Unlimited by default; explicit values still respected
+}
+UNLIMITED_RUNTIME_TOKENS = {"unlimited", "none", "inf", "infinite", "0", "0.0"}
 ALLOWED_RESOURCE_KEYS = ALLOWED_CLUSTER_KEYS
+
+
+def resolve_max_runtime_hours(
+    raw_value: Any,
+    priority: Optional[str] = DEFAULT_SCHEDULING_PRIORITY,
+) -> Optional[float]:
+    """Validate and resolve MAX_RUNTIME_HOURS according to scheduling priority.
+
+    - high / normal : default 24h, explicit values must be in (0, 24].
+    - low           : default 48h, explicit values must be in (0, 48].
+    - extra_low     : default None (unlimited), explicit values > 0 respected with no upper cap;
+                      'unlimited' / 'none' / '0' resolves to None (unlimited).
+    """
+    prio = (priority or DEFAULT_SCHEDULING_PRIORITY).strip().lower()
+    if prio not in VALID_SCHEDULING_PRIORITIES:
+        raise ValueError(
+            f"Invalid scheduling priority '{priority}'. Must be one of {VALID_SCHEDULING_PRIORITIES}."
+        )
+    limit = PRIORITY_MAX_RUNTIME_LIMITS_HOURS[prio]
+
+    if raw_value is None:
+        return limit
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip().strip('"\'').lower()
+        if not cleaned:
+            return limit
+        if cleaned in UNLIMITED_RUNTIME_TOKENS:
+            if limit is None:
+                return None
+            raise ValueError(
+                f"Unlimited MAX_RUNTIME_HOURS is only allowed for 'extra_low' priority "
+                f"(maximum is {limit:g}h for '{prio}')."
+            )
+        try:
+            hours = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid MAX_RUNTIME_HOURS value: {raw_value!r}") from exc
+    else:
+        try:
+            hours = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid MAX_RUNTIME_HOURS value: {raw_value!r}") from exc
+
+    if hours <= 0:
+        if limit is None and hours == 0:
+            return None
+        max_desc = "unlimited" if limit is None else f"{limit:g}h"
+        raise ValueError(
+            f"MAX_RUNTIME_HOURS must be positive (found: {hours:g}h, limit for '{prio}': {max_desc})."
+        )
+    if limit is not None and hours > limit:
+        raise ValueError(
+            f"MAX_RUNTIME_HOURS={hours:g}h exceeds the {limit:g}h limit for priority '{prio}'."
+        )
+    return hours
 
 # Constantes opérationnelles propres à l'ordonnanceur Cluster-CI v3
 ALLOW_PACKING: bool = True

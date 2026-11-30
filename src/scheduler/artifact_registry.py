@@ -551,41 +551,46 @@ def get_dag_stage_outputs(
                 if is_dir:
                     directory_outputs[norm_p] = info
 
-    def _extract_outs_meta(outs_obj: Any, default_cache: bool = True) -> list[tuple[str, bool]]:
-        """Extracts list of (path_string, is_cached_bool) from dvc.yaml outs/metrics/plots."""
-        results: list[tuple[str, bool]] = []
+    def _extract_outs_meta(outs_obj: Any, default_cache: bool = True) -> list[tuple[str, bool, bool]]:
+        """Extracts list of (path_string, is_cached_bool, is_persist_bool) from dvc.yaml outs/metrics/plots."""
+        results: list[tuple[str, bool, bool]] = []
         if isinstance(outs_obj, list):
             for item in outs_obj:
                 if isinstance(item, str):
-                    results.append((item, default_cache))
+                    results.append((item, default_cache, False))
                 elif isinstance(item, Mapping):
                     if "path" in item:
                         p = str(item["path"])
                         c = bool(item.get("cache", default_cache))
-                        results.append((p, c))
+                        pers = bool(item.get("persist", False))
+                        results.append((p, c, pers))
                     else:
                         for k, v in item.items():
                             if isinstance(k, str):
                                 c = default_cache
+                                pers = False
                                 if isinstance(v, Mapping):
                                     c = bool(v.get("cache", default_cache))
+                                    pers = bool(v.get("persist", False))
                                 elif isinstance(v, bool):
                                     c = v
-                                results.append((k, c))
+                                results.append((k, c, pers))
         elif isinstance(outs_obj, str):
-            results.append((outs_obj, default_cache))
+            results.append((outs_obj, default_cache, False))
         elif isinstance(outs_obj, Mapping):
             if "path" in outs_obj:
-                results.append((str(outs_obj["path"]), bool(outs_obj.get("cache", default_cache))))
+                results.append((str(outs_obj["path"]), bool(outs_obj.get("cache", default_cache)), bool(outs_obj.get("persist", False))))
             else:
                 for k, v in outs_obj.items():
                     if isinstance(k, str):
                         c = default_cache
+                        pers = False
                         if isinstance(v, Mapping):
                             c = bool(v.get("cache", default_cache))
+                            pers = bool(v.get("persist", False))
                         elif isinstance(v, bool):
                             c = v
-                        results.append((k, c))
+                        results.append((k, c, pers))
         return results
 
     # 2. Parse dvc.yaml stages
@@ -610,23 +615,25 @@ def get_dag_stage_outputs(
 
                 for item_val in items_list:
                     sub_stage = f"{st_name}@{item_val}"
-                    for raw_p, is_cache in do_outs:
+                    for raw_p, is_cache, is_persist in do_outs:
                         resolved = raw_p.replace("${item}", item_val).replace("$item", item_val)
                         norm_p = os.path.normpath(resolved).replace("\\", "/").rstrip("/")
                         if not norm_p or norm_p == ".":
                             continue
                         is_dir = raw_p.endswith("/") or raw_p.endswith("\\")
                         if norm_p not in exact_outputs:
-                            exact_outputs[norm_p] = {"stage": sub_stage, "md5": None, "is_dir": is_dir, "cache": is_cache}
+                            exact_outputs[norm_p] = {"stage": sub_stage, "md5": None, "is_dir": is_dir, "cache": is_cache, "persist": is_persist}
                         else:
                             exact_outputs[norm_p]["cache"] = is_cache
+                            exact_outputs[norm_p]["persist"] = is_persist
                         if is_dir:
                             if norm_p not in directory_outputs:
-                                directory_outputs[norm_p] = {"stage": sub_stage, "md5": None, "is_dir": True, "cache": is_cache}
+                                directory_outputs[norm_p] = {"stage": sub_stage, "md5": None, "is_dir": True, "cache": is_cache, "persist": is_persist}
                             else:
                                 directory_outputs[norm_p]["cache"] = is_cache
+                                directory_outputs[norm_p]["persist"] = is_persist
 
-                for raw_p, is_cache in do_outs:
+                for raw_p, is_cache, _is_persist in do_outs:
                     norm_p = os.path.normpath(raw_p).replace("\\", "/").rstrip("/")
                     if "${" in norm_p or "$" in norm_p:
                         pat_str = re.escape(norm_p)
@@ -640,20 +647,22 @@ def get_dag_stage_outputs(
                 st_outs = _extract_outs_meta(st_def.get("outs", []), default_cache=True)
                 st_outs.extend(_extract_outs_meta(st_def.get("metrics", []), default_cache=False))
                 st_outs.extend(_extract_outs_meta(st_def.get("plots", []), default_cache=False))
-                for raw_p, is_cache in st_outs:
+                for raw_p, is_cache, is_persist in st_outs:
                     norm_p = os.path.normpath(raw_p).replace("\\", "/").rstrip("/")
                     if not norm_p or norm_p == ".":
                         continue
                     is_dir = raw_p.endswith("/") or raw_p.endswith("\\")
                     if norm_p not in exact_outputs:
-                        exact_outputs[norm_p] = {"stage": str(st_name), "md5": None, "is_dir": is_dir, "cache": is_cache}
+                        exact_outputs[norm_p] = {"stage": str(st_name), "md5": None, "is_dir": is_dir, "cache": is_cache, "persist": is_persist}
                     else:
                         exact_outputs[norm_p]["cache"] = is_cache
+                        exact_outputs[norm_p]["persist"] = is_persist
                     if is_dir:
                         if norm_p not in directory_outputs:
-                            directory_outputs[norm_p] = {"stage": str(st_name), "md5": None, "is_dir": True, "cache": is_cache}
+                            directory_outputs[norm_p] = {"stage": str(st_name), "md5": None, "is_dir": True, "cache": is_cache, "persist": is_persist}
                         else:
                             directory_outputs[norm_p]["cache"] = is_cache
+                            directory_outputs[norm_p]["persist"] = is_persist
 
     return exact_outputs, directory_outputs, pattern_outputs
 

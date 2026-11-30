@@ -28,7 +28,8 @@ try:
     from defaults import (
         DEFAULT_DOCKER_IMAGE, DEFAULT_CPUS, DEFAULT_RAM_GB, DEFAULT_VRAM_GB,
         DEFAULT_STORAGE_GB, ALLOW_PACKING, OS_HEADROOM_GB,
-        RUNNER_HEARTBEAT_TIMEOUT_S, MAX_WORKERS_PER_JOB, ALLOWED_RESOURCE_KEYS
+        RUNNER_HEARTBEAT_TIMEOUT_S, MAX_WORKERS_PER_JOB, ALLOWED_RESOURCE_KEYS,
+        resolve_max_runtime_hours
     )
     from scheduler_loop import (
         validate_plan, handle_next_node, is_unified_memory, is_worker_admissible_for_node,
@@ -48,7 +49,8 @@ except ImportError:
     from src.scheduler.defaults import (
         DEFAULT_DOCKER_IMAGE, DEFAULT_CPUS, DEFAULT_RAM_GB, DEFAULT_VRAM_GB,
         DEFAULT_STORAGE_GB, ALLOW_PACKING, OS_HEADROOM_GB,
-        RUNNER_HEARTBEAT_TIMEOUT_S, MAX_WORKERS_PER_JOB, ALLOWED_RESOURCE_KEYS
+        RUNNER_HEARTBEAT_TIMEOUT_S, MAX_WORKERS_PER_JOB, ALLOWED_RESOURCE_KEYS,
+        resolve_max_runtime_hours
     )
     from src.scheduler.scheduler_loop import (
         validate_plan, handle_next_node, is_unified_memory, is_worker_admissible_for_node,
@@ -228,7 +230,7 @@ def require_token():
         return jsonify({"error": "Unauthorized"}), 401
     # Only protect API endpoints that workers or users use to modify state
     protected_endpoints = ['register_worker', 'submit_job', 'submit_maintenance_job', 'update_job_status', 'worker_poll', 'notify_cleanup', 'maintenance_on', 'maintenance_off', 'download_code', 'sync_results', 'get_job_results', 'create_local_transfer', 'upload_local_transfer_chunk', 'complete_local_transfer', 'delete_local_transfer']
-    local_transfers = {'download_code', 'sync_results', 'get_job_results', 'get_local_node_results', 'create_local_transfer',
+    local_transfers = {'download_code', 'sync_results', 'get_job_results', 'get_local_node_results', 'get_preempt_checkpoint', 'create_local_transfer',
                        'upload_local_transfer_chunk', 'complete_local_transfer', 'delete_local_transfer'}
     if request.endpoint in local_transfers and not local_token_valid():
         return jsonify({"error": "Unauthorized"}), 401
@@ -236,13 +238,26 @@ def require_token():
         if not check_token():
             return jsonify({"error": "Unauthorized"}), 401
 
+
+def cleanup_preempt_checkpoints(job_id):
+    """Remove temporary GitOps preemption checkpoints after terminal job completion/failure."""
+    cp_dir = _preempt_checkpoint_dir(job_id)
+    if cp_dir and os.path.isdir(cp_dir):
+        try:
+            shutil.rmtree(cp_dir)
+            app.logger.info(f"🧹 Cleaned up preemption checkpoints for job {job_id}")
+        except Exception as e:
+            app.logger.warning(f"Failed to cleanup preemption checkpoints for {job_id}: {e}")
+
+
 def cleanup_local_archive(job_id_or_path):
-    """Clean up uploaded local source code archive after job completion or failure."""
+    """Clean up uploaded local source code archive and preemption checkpoints after job completion or failure."""
     try:
         if isinstance(job_id_or_path, str) and os.path.exists(job_id_or_path) and job_id_or_path.endswith('.tar.gz'):
             os.remove(job_id_or_path)
             app.logger.info(f"🧹 Cleaned up local source archive: {job_id_or_path}")
         else:
+            cleanup_preempt_checkpoints(job_id_or_path)
             with get_db_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute('SELECT local_archive_path FROM jobs WHERE job_id = ?', (job_id_or_path,))
@@ -361,6 +376,28 @@ def _cleanup_stale_local_results():
             continue
 
 
+def _cleanup_stale_preempt_checkpoints():
+    root = os.path.join(REPOS_DIR, "_preempt_checkpoints")
+    if not os.path.isdir(root):
+        return
+    cutoff = time.time() - LOCAL_RESULTS_MAX_AGE_SECONDS
+    for name in os.listdir(root):
+        path = os.path.join(root, name)
+        try:
+            with get_db_conn() as conn:
+                job = conn.execute('SELECT status FROM jobs WHERE job_id = ?', (name,)).fetchone()
+            if job and job['status'] in ('pending', 'assigned', 'running'):
+                continue  # Active GitOps preemption checkpoints must not expire while job runs.
+            if os.path.getmtime(path) >= cutoff:
+                continue
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            continue
+
+
 def _sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -376,7 +413,7 @@ def _sha256_file(path):
 def create_local_transfer():
     data = request.get_json(silent=True) or {}
     purpose = data.get("purpose")
-    if purpose not in ("source", "results", "node_results"):
+    if purpose not in ("source", "results", "node_results", "preempt_checkpoint"):
         return jsonify({"error": "Invalid transfer purpose"}), 400
     try:
         total_size = int(data.get("total_size"))
@@ -392,9 +429,12 @@ def create_local_transfer():
     node_name = data.get('node_name')
     if purpose == 'node_results' and not _local_node_results_path(job_id, node_name):
         return jsonify({"error": "A local DAG node is required"}), 400
+    if purpose == 'preempt_checkpoint' and not _preempt_checkpoint_node_path(job_id, node_name):
+        return jsonify({"error": "A non-local DAG node is required for preemption checkpoints"}), 400
 
     _cleanup_stale_local_transfers()
     _cleanup_stale_local_results()
+    _cleanup_stale_preempt_checkpoints()
     transfer_id = str(uuid.uuid4())
     paths = _transfer_paths(transfer_id)
     os.makedirs(paths["chunks"], mode=0o700)
@@ -402,7 +442,7 @@ def create_local_transfer():
         "transfer_id": transfer_id,
         "purpose": purpose,
         "job_id": job_id if purpose != "source" else None,
-        "node_name": node_name if purpose == 'node_results' else None,
+        "node_name": node_name if purpose in ('node_results', 'preempt_checkpoint') else None,
         "total_size": total_size,
         "sha256": expected_sha256,
         "chunk_size": LOCAL_TRANSFER_CHUNK_SIZE,
@@ -508,6 +548,10 @@ def complete_local_transfer(transfer_id):
         result_zip_path = _local_node_results_path(metadata['job_id'], metadata['node_name'])
         if not result_zip_path:
             return jsonify({'error': 'Local node no longer exists'}), 404
+    elif metadata['purpose'] == 'preempt_checkpoint':
+        result_zip_path = _preempt_checkpoint_node_path(metadata['job_id'], metadata['node_name'])
+        if not result_zip_path:
+            return jsonify({'error': 'GitOps DAG node no longer exists'}), 404
     else:
         _, result_zip_path = _local_results_paths(metadata["job_id"])
     os.makedirs(os.path.dirname(result_zip_path), exist_ok=True)
@@ -857,6 +901,7 @@ def cancel_job_cleanly(job_id, exit_code=-15, reason="unspecified"):
         ''', (exit_code, job_id))
         conn.commit()
 
+    _stop_detached_log_relay(job_id)
     cleanup_local_archive(job_id)
     app.logger.info(f"🛑 cancel_job_cleanly({job_id}): done — job marked as failed")
     return True
@@ -1068,6 +1113,12 @@ def submit_job():
     if scheduling_priority not in ("high", "normal", "low", "extra_low"):
         return jsonify({"error": f"Invalid priority: {raw_prio}. Must be 'high', 'normal', 'low', or 'extra_low'"}), 400
 
+    if not is_maintenance:
+        try:
+            max_runtime_hours = resolve_max_runtime_hours(max_runtime_hours, scheduling_priority)
+        except ValueError as rt_err:
+            return jsonify({"error": str(rt_err)}), 400
+
     # 2. Insert new job
     plan_json_str = json.dumps(plan) if plan else None
     with get_db_conn() as conn:
@@ -1204,7 +1255,7 @@ def scheduler_status():
             w['gpus_allocated'] = len(alloc.get('allocated_gpu_ids', []))
             w['gpu_holders'] = alloc.get('gpu_holders', {})
             cursor.execute('''
-                SELECT job_id, repo, branch, username, ram_required_gb, max_runtime_hours, status, created_at, started_at, is_local, job_type, is_maintenance
+                SELECT job_id, repo, branch, username, ram_required_gb, max_runtime_hours, status, created_at, started_at, runtime_anchor_at, scheduling_priority, is_local, job_type, is_maintenance
                 FROM jobs
                 WHERE worker_id = ? AND status IN ('running', 'assigned')
                 LIMIT 1
@@ -1217,7 +1268,7 @@ def scheduler_status():
                 
         # 2. Fetch the pending queue ordered by priority (maintenance first, then FIFO)
         cursor.execute('''
-            SELECT job_id, repo, branch, username, ram_required_gb, status, created_at, is_local, job_type, is_maintenance
+            SELECT job_id, repo, branch, username, ram_required_gb, max_runtime_hours, scheduling_priority, status, created_at, is_local, job_type, is_maintenance
             FROM jobs
             WHERE status = 'pending'
             ORDER BY (CASE WHEN job_type = 'maintenance' OR is_maintenance = 1 THEN 0 ELSE 1 END) ASC, created_at ASC
@@ -1392,6 +1443,35 @@ def _local_node_results_path(job_id, node_name):
     if not node or not node['is_local']:
         return None
     return os.path.join(directory, '.nodes', hashlib.sha256(node_name.encode()).hexdigest() + '.zip')
+
+
+def _preempt_checkpoint_dir(job_id):
+    try:
+        normalized_job_id = str(uuid.UUID(str(job_id)))
+    except (ValueError, AttributeError):
+        return None
+    return os.path.join(REPOS_DIR, "_preempt_checkpoints", normalized_job_id)
+
+
+def _preempt_checkpoint_node_path(job_id, node_name):
+    directory = _preempt_checkpoint_dir(job_id)
+    if not directory or not isinstance(node_name, str):
+        return None
+    with get_db_conn() as conn:
+        node = conn.execute('SELECT j.is_local FROM job_nodes n JOIN jobs j ON j.job_id=n.job_id '
+                            'WHERE n.job_id=? AND n.node_name=?', (job_id, node_name)).fetchone()
+    if not node or node['is_local']:
+        return None
+    return os.path.join(directory, hashlib.sha256(node_name.encode()).hexdigest() + '.zip')
+
+
+@app.route('/api/jobs/<job_id>/preempt_checkpoints/<path:node_name>', methods=['GET'])
+def get_preempt_checkpoint(job_id, node_name):
+    path = _preempt_checkpoint_node_path(job_id, node_name)
+    if not path or not os.path.isfile(path):
+        return jsonify({'error': 'Preemption checkpoint unavailable'}), 404
+    os.utime(os.path.dirname(path), None)
+    return send_file(path, mimetype='application/zip')
 
 
 @app.route('/api/jobs/<job_id>/node_results/<path:node_name>', methods=['GET'])
@@ -1641,7 +1721,10 @@ def worker_poll(worker_id):
                     "env_vars": selected_job.get("env_vars"),
                     "home_worker": selected_job.get("home_worker"),
                     "is_home_worker": (worker_id == selected_job.get("home_worker")),
-                    "default_image": DEFAULT_DOCKER_IMAGE
+                    "default_image": DEFAULT_DOCKER_IMAGE,
+                    "max_runtime_hours": selected_job.get("max_runtime_hours"),
+                    "scheduling_priority": selected_job.get("scheduling_priority") or "normal",
+                    "runtime_anchor_at": selected_job.get("runtime_anchor_at"),
                 })
             else:
                 return jsonify(selected_job)
@@ -1674,21 +1757,104 @@ def api_runner_heartbeat(job_id):
     record_runner_heartbeat(job_id, runner_id, worker, current_node)
     return jsonify({"status": "ok"})
 
+_detached_log_relays = {}
+_detached_log_relays_lock = threading.Lock()
+_RELAY_CHANNEL_RE = re.compile(r"^[A-Za-z0-9_.-]{4,128}$")
+
+
+def _stop_detached_log_relay(job_id):
+    """Terminate any detached Headnode ppng.io log relay spawned for a GHA-handed-off job."""
+    with _detached_log_relays_lock:
+        proc = _detached_log_relays.pop(job_id, None)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _start_detached_log_relay(job_id, commit_sha, log_offset=0):
+    """Spawn a detached Headnode log_stream_relay.py for a non-local job after GHA timeout handoff."""
+    channel_id = str(commit_sha or "").strip()
+    if not _RELAY_CHANNEL_RE.match(channel_id):
+        raise ValueError(f"Invalid relay channel_id: {commit_sha!r}")
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT is_local, status FROM jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    if not row:
+        return False, "Job not found", 404
+    if row["is_local"]:
+        return False, "ppng.io log relay is strictly forbidden for --local jobs", 400
+    if row["status"] in ("completed", "failed"):
+        return False, "Job already terminated", 200
+
+    relay_script = os.path.join(_repo_root, "src", "runner", "log_stream_relay.py")
+    if not os.path.isfile(relay_script):
+        return False, "log_stream_relay.py not found on Headnode", 500
+
+    with _detached_log_relays_lock:
+        for existing_jid, existing_proc in list(_detached_log_relays.items()):
+            if existing_proc.poll() is not None:
+                _detached_log_relays.pop(existing_jid, None)
+        cur = _detached_log_relays.get(job_id)
+        if cur is not None and cur.poll() is None:
+            return True, "Detached log relay already running", 200
+
+        safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "-", str(job_id))
+        relay_log_file = os.path.join(tempfile.gettempdir(), f"cluster_detached_relay_{safe_jid}.log")
+        internal_url = os.environ.get(
+            "HEADNODE_INTERNAL_URL",
+            f"http://127.0.0.1:{os.environ.get('HEADNODE_PORT', '5000')}",
+        )
+        cmd = [
+            sys.executable, "-u", relay_script,
+            "--log-file", relay_log_file,
+            "--channel-id", channel_id,
+            "--headnode-url", internal_url,
+            "--job-id", str(job_id),
+            "--initial-log-offset", str(max(0, int(log_offset or 0))),
+            "--cleanup-log-file",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _detached_log_relays[job_id] = proc
+    app.logger.info(f"📡 Started detached Headnode log relay (pid={proc.pid}) for job {job_id} on channel {channel_id[:12]}...")
+    return True, "Detached Headnode log relay started", 200
+
+
 @app.route('/update_job_status', methods=['POST'])
 def update_job_status():
     data = request.json
     job_id = data.get('job_id')
 
-    # Handle GHA detachment (non-draft branch workflow replacement).
-    # When GHA cancels a workflow due to concurrency on a non-draft branch,
-    # submit_job.py sends detach_gha=True instead of a full cancellation.
+    # Handle GHA detachment (non-draft branch workflow replacement or GHA timeout handoff).
     # We clear gh_run_id so clean_ghosts won't kill the still-running worker job.
     if data.get('detach_gha'):
         with get_db_conn() as conn:
             cursor = conn.cursor()
             cursor.execute('UPDATE jobs SET gh_run_id = NULL WHERE job_id = ?', (job_id,))
             conn.commit()
-        app.logger.info(f"🔗 GHA detached from job {job_id} (non-draft branch concurrency replacement — worker job continues)")
+        if data.get('handoff_log_relay'):
+            commit_sha = data.get('commit_sha')
+            if not commit_sha:
+                with get_db_conn() as conn:
+                    r = conn.execute('SELECT commit_hash FROM jobs WHERE job_id = ?', (job_id,)).fetchone()
+                    commit_sha = r['commit_hash'] if r else None
+            try:
+                ok, msg, code = _start_detached_log_relay(job_id, commit_sha, log_offset=data.get('log_offset', 0))
+            except ValueError as err:
+                return jsonify({"error": str(err)}), 400
+            if not ok and code >= 400:
+                return jsonify({"error": msg}), code
+            app.logger.info(f"🔗 GHA timeout handoff complete for job {job_id} ({msg})")
+            return jsonify({"status": "ok", "message": msg, "relay_handed_off": bool(ok)}), 200
+        app.logger.info(f"🔗 GHA detached from job {job_id} (worker job continues)")
         return jsonify({"status": "ok", "message": "GHA run detached, worker job preserved"})
 
     status = data.get('status')
@@ -1728,6 +1894,7 @@ def update_job_status():
                     cursor.execute("""
                         UPDATE jobs SET status='pending', worker_id=NULL, runner_id=NULL,
                             gpu_ids='[]', preempting=0, preempt_count=COALESCE(preempt_count,0)+1,
+                            runtime_anchor_at=NULL,
                             exit_code=NULL, finished_at=NULL, error_message=NULL, failure_reason=NULL
                         WHERE job_id=?
                     """, (job_id,))
@@ -1834,12 +2001,26 @@ def update_job_status():
                 ''', (job_id,))
                 cleanup_local_archive(job_id)
             else:
-                cursor.execute('''
-                    UPDATE jobs SET
-                        status = 'running',
-                        commit_hash = COALESCE(?, commit_hash)
-                    WHERE job_id = ?
-                ''', (commit_hash, job_id))
+                still_running_nodes = cursor.execute(
+                    "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND status IN ('running', 'preempting')",
+                    (job_id,),
+                ).fetchone()[0]
+                if still_running_nodes == 0:
+                    cursor.execute('''
+                        UPDATE jobs SET
+                            status = 'running',
+                            runtime_anchor_at = NULL,
+                            commit_hash = COALESCE(?, commit_hash)
+                        WHERE job_id = ?
+                    ''', (commit_hash, job_id))
+                else:
+                    cursor.execute('''
+                        UPDATE jobs SET
+                            status = 'running',
+                            runtime_anchor_at = CURRENT_TIMESTAMP,
+                            commit_hash = COALESCE(?, commit_hash)
+                        WHERE job_id = ?
+                    ''', (commit_hash, job_id))
 
             conn.commit()
             return jsonify({"status": "ok", "message": "Preemption handled and node requeued cleanly"})
@@ -1860,14 +2041,25 @@ def update_job_status():
             return jsonify({"status": "ok", "message": "Cancellation signal routed cleanly"})
 
         if status == 'running':
-            cursor.execute('''
-                UPDATE jobs SET
-                    status = ?,
-                    started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
-                    commit_hash = COALESCE(?, commit_hash),
-                    viewer_port = COALESCE(?, viewer_port)
-                WHERE job_id = ?
-            ''', (status, commit_hash, viewer_port, job_id))
+            if is_parallel_or_dag:
+                cursor.execute('''
+                    UPDATE jobs SET
+                        status = ?,
+                        started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+                        commit_hash = COALESCE(?, commit_hash),
+                        viewer_port = COALESCE(?, viewer_port)
+                    WHERE job_id = ?
+                ''', (status, commit_hash, viewer_port, job_id))
+            else:
+                cursor.execute('''
+                    UPDATE jobs SET
+                        status = ?,
+                        started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+                        runtime_anchor_at = COALESCE(runtime_anchor_at, CURRENT_TIMESTAMP),
+                        commit_hash = COALESCE(?, commit_hash),
+                        viewer_port = COALESCE(?, viewer_port)
+                    WHERE job_id = ?
+                ''', (status, commit_hash, viewer_port, job_id))
         elif status in ['completed', 'failed']:
             err_msg = data.get('error_message')
             failure_reason = data.get('failure_reason')
@@ -3134,6 +3326,7 @@ def periodic_clean_ghosts():
                 _cleanup_stale_local_transfers,
                 _cleanup_stale_local_results,
                 _cleanup_stale_local_uploads,
+                _cleanup_stale_preempt_checkpoints,
             ):
                 try:
                     cleanup_fn()

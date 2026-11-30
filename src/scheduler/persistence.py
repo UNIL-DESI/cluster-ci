@@ -252,6 +252,7 @@ def init_db():
         'preempted_by TEXT',
         'preempted_at TIMESTAMP',
         'preempting INTEGER DEFAULT 0',
+        'runtime_anchor_at TIMESTAMP',
     ]:
         col_name = col_def.split()[0]
         try:

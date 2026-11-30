@@ -472,7 +472,7 @@ def _persist_executors_state():
                 "is_parallel": bool(ex.get("is_parallel")),
                 "is_local": bool(ex.get("is_local")),
                 "start_time": ex.get("start_time", time.time()),
-                "max_runtime_hours": ex.get("max_runtime_hours", 24.0),
+                "max_runtime_hours": ex.get("max_runtime_hours"),
                 "workspace_key": ex.get("workspace_key") or (("_local/" + ex.get("repo", "")) if ex.get("is_local") else ex.get("repo", "")),
                 "secrets_file": ex.get("secrets_file"),
                 "log_path": ex.get("log_path"),
@@ -493,16 +493,17 @@ def _watch_adopted_executor(entry, proc_adapter):
     is_parallel = bool(entry.get("is_parallel"))
     workspace_key = entry.get("workspace_key") or entry.get("repo") or ""
     secrets_file = entry.get("secrets_file")
-    max_runtime_hours = entry.get("max_runtime_hours") or 24.0
+    max_runtime_hours = entry.get("max_runtime_hours")
     start_time = entry.get("start_time") or time.time()
-    timeout_seconds = max_runtime_hours * 3600
+    timeout_seconds = (float(max_runtime_hours) * 3600) if (max_runtime_hours is not None and float(max_runtime_hours) > 0) else None
+    last_runtime_anchor = None
     last_db_check = time.time()
 
     logger.info(f"🔄 [HOT-RELOAD] Resumed supervision of adopted executor {runner_id} (job={job_id}, pid={proc_adapter.pid})")
     try:
         while proc_adapter.poll() is None:
             time.sleep(2)
-            if time.time() - start_time > timeout_seconds:
+            if timeout_seconds is not None and (time.time() - start_time) > timeout_seconds:
                 logger.error(f"❌ [WATCHDOG] Adopted job {job_id} exceeded {max_runtime_hours}h limit. Terminating.")
                 safe_job_id = str(job_id).replace('/', '-')
                 safe_docker_rm_f([f"cluster-job-{safe_job_id}", f"cluster-viewer-{safe_job_id}"], timeout=8)
@@ -521,7 +522,22 @@ def _watch_adopted_executor(entry, proc_adapter):
                 try:
                     resp = requests.get(f"{HEADNODE_URL}/job_status/{job_id}", headers=get_headers(), timeout=5, allow_redirects=False)
                     if resp.status_code == 200:
-                        db_status = resp.json().get("status")
+                        job_db = resp.json()
+                        db_status = job_db.get("status")
+                        remote_max = job_db.get("max_runtime_hours")
+                        if remote_max is None or float(remote_max) <= 0:
+                            max_runtime_hours = None
+                            timeout_seconds = None
+                        else:
+                            max_runtime_hours = float(remote_max)
+                            timeout_seconds = max_runtime_hours * 3600
+                        remote_anchor = job_db.get("runtime_anchor_at")
+                        if remote_anchor is None and is_parallel:
+                            start_time = time.time()
+                        elif remote_anchor and remote_anchor != last_runtime_anchor:
+                            if last_runtime_anchor is not None:
+                                start_time = time.time()
+                            last_runtime_anchor = remote_anchor
                         if db_status not in ["running", "assigned", "completed"]:
                             logger.warning(f"⚠️ [SELF-HEALING] Adopted job {job_id} is '{db_status}' in Headnode DB. Stopping local container/process.")
                             safe_job_id = str(job_id).replace('/', '-')
@@ -642,7 +658,7 @@ def adopt_surviving_executors():
                 "is_parallel": bool(entry.get("is_parallel")),
                 "is_local": bool(entry.get("is_local")),
                 "start_time": entry.get("start_time", time.time()),
-                "max_runtime_hours": entry.get("max_runtime_hours", 24.0),
+                "max_runtime_hours": entry.get("max_runtime_hours"),
                 "workspace_key": entry.get("workspace_key"),
                 "secrets_file": entry.get("secrets_file"),
                 "log_path": entry.get("log_path"),
@@ -1455,7 +1471,7 @@ def execute_job(job):
             )
             if runner_id in active_executors:
                 active_executors[runner_id]["process"] = process
-                active_executors[runner_id]["max_runtime_hours"] = max_runtime_hours or 24.0
+                active_executors[runner_id]["max_runtime_hours"] = max_runtime_hours
                 active_executors[runner_id]["workspace_key"] = workspace_key
                 active_executors[runner_id]["secrets_file"] = secrets_file
                 active_executors[runner_id]["log_path"] = log_path
@@ -1468,16 +1484,17 @@ def execute_job(job):
 
         port_reported = False
         start_time = time.time()
-        timeout_seconds = (max_runtime_hours * 3600) if max_runtime_hours else (24 * 3600)
+        timeout_seconds = (float(max_runtime_hours) * 3600) if (max_runtime_hours is not None and float(max_runtime_hours) > 0) else None
+        last_runtime_anchor = job.get("runtime_anchor_at")
 
         # Status monitoring loop
         last_db_check = time.time()
         while process.poll() is None:
             time.sleep(2)
             
-            # 1. Watchdog: Check for timeout
+            # 1. Watchdog: Check for timeout (disabled when max_runtime_hours is None / unlimited)
             elapsed = time.time() - start_time
-            if elapsed > timeout_seconds:
+            if timeout_seconds is not None and elapsed > timeout_seconds:
                 logger.error(f"❌ [WATCHDOG] Job {job_id} exceeded its {max_runtime_hours}h limit. Triggering forced destruction.")
                 error_msg = f"\n❌ [CLUSTER WATCHDOG] Job exceeded maximum runtime of {max_runtime_hours} hours. Terminating.\n"
                 log_file.write(error_msg)
@@ -1511,6 +1528,20 @@ def execute_job(job):
                     if resp.status_code == 200:
                         job_db = resp.json()
                         db_status = job_db.get("status")
+                        remote_max = job_db.get("max_runtime_hours")
+                        if remote_max is None or float(remote_max) <= 0:
+                            max_runtime_hours = None
+                            timeout_seconds = None
+                        else:
+                            max_runtime_hours = float(remote_max)
+                            timeout_seconds = max_runtime_hours * 3600
+                        remote_anchor = job_db.get("runtime_anchor_at")
+                        if remote_anchor is None and is_parallel:
+                            start_time = time.time()
+                        elif remote_anchor and remote_anchor != last_runtime_anchor:
+                            if last_runtime_anchor is not None:
+                                start_time = time.time()
+                            last_runtime_anchor = remote_anchor
                         if db_status not in ["running", "assigned", "completed"]:
                             logger.warning(f"⚠️ [SELF-HEALING] Active job {job_id} is marked as '{db_status}' in Headnode DB. Initiating instant local physical destruction!")
                             
@@ -1953,7 +1984,7 @@ def cancel_job(target_id):
             }), 404
 
 
-def _stop_runner_and_preserve(runner_id, process_to_kill, grace_period_s=30, executor=None):
+def _stop_runner_and_preserve(runner_id, process_to_kill, grace_period_s=35, executor=None):
     """Termine gracieusement un runner préempté (SIGTERM puis SIGKILL après 30s) sans marquer le job comme échoué."""
     logger.info(f"🛑 [PREEMPTION] Terminating runner {runner_id} (grace period {grace_period_s}s)")
     if process_to_kill:
@@ -2051,10 +2082,17 @@ def _stop_runner_and_preserve(runner_id, process_to_kill, grace_period_s=30, exe
                        DVC_NO_ANALYTICS='1')
             subprocess.run([sys.executable, os.path.join(BASE_DIR, 'src', 'runner', 'dvc_git_helper.py'),
                             'sync-local-results'], cwd=workspace, env=env, check=True, timeout=610)
+    elif executor and executor.get('is_parallel'):
+        from src.runner.local_workspace import preempt_record_path, preserve_preempt_checkpoint
+        preserved = preserve_preempt_checkpoint(
+            preempt_record_path(executor['job_id'], runner_id), HEADNODE_URL, CLUSTER_TOKEN
+        )
+        if preserved:
+            logger.info(f"💾 [PREEMPTION] Preserved persist:true checkpoints on Headnode for GitOps runner {runner_id}")
     logger.info(f"✅ [PREEMPTION] Preemption cleanup complete for runner {runner_id}")
 
 
-def _async_runner_preempt_cleanup(runner_id, process_to_kill, grace_period_s=30, executor=None):
+def _async_runner_preempt_cleanup(runner_id, process_to_kill, grace_period_s=35, executor=None):
     global current_job_id, current_process
     try:
         _stop_runner_and_preserve(runner_id, process_to_kill, grace_period_s, executor)
@@ -2099,7 +2137,7 @@ def preempt_runner(runner_id):
 
     cleanup_thread = threading.Thread(
         target=_async_runner_preempt_cleanup,
-        args=(runner_id, matching_process, 30, matching_executor),
+        args=(runner_id, matching_process, 35, matching_executor),
         daemon=True
     )
     cleanup_thread.start()
@@ -2107,7 +2145,7 @@ def preempt_runner(runner_id):
     return jsonify({
         "status": "preempting",
         "runner_id": runner_id,
-        "message": "Preemption initiated with 30s graceful SIGTERM."
+        "message": "Preemption initiated with 25s container / 35s runner graceful SIGTERM."
     }), 202
 
 

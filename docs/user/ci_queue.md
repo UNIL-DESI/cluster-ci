@@ -118,12 +118,12 @@ flowchart TD
 ### Targeted Priority Preemption Engine (`high`, `normal`, `low`, `extra_low`)
 To guarantee fast turnaround for interactive and urgent experiments while still filling idle GPU time with long checkpointed runs, Cluster-CI implements a 4-level priority and targeted preemption engine (`src/scheduler/scheduler_loop.py`):
 
-| Priority | Queue Rank | Can Preempt | Can Be Preempted By | Ideal Use Case |
-| :--- | :---: | :--- | :--- | :--- |
-| **`high`** | `0` | `extra_low` (first), `low` | *(Immune)* | Urgent deadlines, short validation runs. |
-| **`normal`** *(default)* | `1` | `extra_low` only | *(Immune)* | Standard research pipelines and iterative development. |
-| **`low`** | `2` | *(None)* | Any `high` job *(when no other worker is free; immune after 5 preemptions)* | Overnight sweeps and secondary experiments. |
-| **`extra_low`** | `3` | *(None)* | Any `normal` or `high` job *(when no other worker is free; always preemptible)* | Very long, resilient background jobs with regular checkpoints (`persist: true`). |
+| Priority | Queue Rank | Default Runtime Limit | Can Preempt | Can Be Preempted By | Ideal Use Case |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| **`high`** | `0` | `24 h` *(max 24 h)* | `extra_low` (first), `low` | *(Immune)* | Urgent deadlines, short validation runs. |
+| **`normal`** *(default)* | `1` | `24 h` *(max 24 h)* | `extra_low` only | *(Immune)* | Standard research pipelines and iterative development. |
+| **`low`** | `2` | `48 h` *(max 48 h)* | *(None)* | Any `high` job *(when no other worker is free; immune after 5 preemptions)* | Overnight sweeps and secondary experiments. |
+| **`extra_low`** | `3` | **Unlimited** *(optional explicit cap)* | *(None)* | Any `normal` or `high` job *(when no other worker is free; always preemptible)* | Very long, resilient background jobs with regular checkpoints (`persist: true`). |
 
 * **Trigger Condition**: A `high` or `normal` priority node is in `ready` state (or classic `pending`), and **no other eligible worker machine has available capacity** to run it without preemption.
 * **Target Victim Selection**:
@@ -134,11 +134,14 @@ To guarantee fast turnaround for interactive and urgent experiments while still 
         * For `extra_low` victims: **no preemption cap**, making `extra_low` ideal for multi-day checkpointed workloads that yield cleanly whenever higher-priority work arrives.
     3. **Minimizing Lost Compute**: Within the same victim priority level, the scheduler picks the most recently started job (`started_at DESC`), preserving long-running computation.
     4. **Hardware Admissibility**: The physical machine released by the victim must satisfy the hardware requirements of the requesting node.
-* **Graceful Eviction Protocol**:
+* **Graceful Eviction & Checkpoint Preservation Protocol**:
     1. The scheduler invokes `POST /api/worker/preempt_runner/<runner_id>`.
-    2. The worker agent sends `SIGTERM` to the container process, granting a **30-second graceful termination window** to save checkpoints and intermediate artifacts (`src/scheduler/worker_agent.py`), followed by `SIGKILL` if still unresponsive.
-    3. The preempted stage is immediately and transparently requeued to `ready` status with `preempt_count += 1`, `preempted_by = "<job_id>:<node_name>"`, and timestamp `preempted_at`.
-    4. **Zero Penalty Guarantee**: Preemption is not an error; it incurs no failure status, leaves `retry_count` and `attempt` intact, and leaves zero error codes.
+    2. The worker agent sends `SIGTERM` (`docker stop -t 25` inside a **35-second graceful termination window**) so training scripts can flush their latest checkpoint (`src/scheduler/worker_agent.py`, `src/runner/branch_executor.py`), followed by `SIGKILL` if still unresponsive.
+    3. **Cross-Worker Checkpoint Handoff (`persist: true`)**:
+        * In `--local` mode, all declared stage outputs are archived and uploaded to the Headnode (`_local_results/<job_id>`).
+        * In GitOps mode, any stage outputs declared with `persist: true` in `dvc.yaml` are archived and uploaded to the token-protected Headnode LAN (`_preempt_checkpoints/<job_id>`, never pushed to GitHub or DVC remote), automatically restored when the stage resumes (even on another worker), and purged upon job completion.
+    4. The preempted stage is immediately and transparently requeued to `ready` status with `preempt_count += 1`, `preempted_by = "<job_id>:<node_name>"`, and timestamp `preempted_at`.
+    5. **Zero Penalty & Timer Reset Guarantee**: Preemption is not an error; it incurs no failure status, leaves `retry_count` and `attempt` intact, **pauses the runtime watchdog while waiting in queue**, and **resets the runtime timer when execution resumes**.
 
 ---
 
@@ -153,8 +156,13 @@ When multiple eligible workers can execute a ready stage, the scheduler selects 
 
 ## 7. Runtime Limits & Auto-Cancellation
 
-### Timeout Watchdog
-Every job must specify `MAX_RUNTIME_HOURS` in its `.cluster-ci` file (maximum: 24 hours). If your job exceeds this limit, it is automatically terminated.
+### Timeout Watchdog (Priority-Aware & Preemption-Resetting)
+`MAX_RUNTIME_HOURS` in `.cluster-ci` is **optional** (omit it by default so priority-based defaults apply):
+* **`high` / `normal`**: defaults to **24 h** (explicit `MAX_RUNTIME_HOURS` allowed up to `24`).
+* **`low`**: defaults to **48 h** (explicit `MAX_RUNTIME_HOURS` allowed up to `48`).
+* **`extra_low`**: **unlimited by default** (explicit `MAX_RUNTIME_HOURS` is respected if set, with no upper ceiling; `unlimited` / `none` / `0` also disable the cap).
+* **Preemption Pause & Reset**: Time spent waiting in the queue after preemption is never billed against `MAX_RUNTIME_HOURS`, and the watchdog clock resets automatically when the preempted job/stage resumes.
+* **Unlimited GitOps Past GitHub Actions Runner Timeout**: For long `low` (>24 h) and unlimited `extra_low` GitOps jobs, `.github/workflows/cluster-ci.yml` uses `timeout-minutes: 7200` (5 days), and 5 minutes before any GHA timeout (including on legacy 24 h workflow files) `submit_job.py` automatically hands off the live `ppng.io` log relay to the Headnode and detaches GHA cleanly so the cluster job runs indefinitely without interruption.
 
 ### Dashboard Cancellation
 You can cancel an active job from the [Dashboard](dashboard.md) by clicking **Stop**. All assigned workers release their containers and reclaim GPU memory within seconds.

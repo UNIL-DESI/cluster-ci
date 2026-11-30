@@ -1212,11 +1212,14 @@ def handle_next_node(req):
                 cursor.execute('SELECT attempt FROM job_nodes WHERE job_id = ? AND node_name = ?', (job_id, candidate_node["node_name"]))
                 att_row = cursor.fetchone()
                 assigned_attempt = att_row[0] if att_row else 1
+                was_preempted = int(candidate_node.get("preempt_count") or 0) > 0
                 cursor.execute('''
                     UPDATE jobs
-                    SET status = 'running', started_at = COALESCE(started_at, CURRENT_TIMESTAMP)
-                    WHERE job_id = ? AND status IN ('pending', 'assigned')
-                ''', (job_id,))
+                    SET status = CASE WHEN status IN ('pending', 'assigned') THEN 'running' ELSE status END,
+                        started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+                        runtime_anchor_at = CASE WHEN ? = 1 OR runtime_anchor_at IS NULL THEN CURRENT_TIMESTAMP ELSE runtime_anchor_at END
+                    WHERE job_id = ?
+                ''', (1 if was_preempted else 0, job_id))
                 conn.commit()
                 assigned_node = candidate_node
                 assigned_res = candidate_res
@@ -1870,24 +1873,41 @@ def schedule_iteration():
         conn.commit()
         _reconcile_stale_assigned_and_orphan_nodes(cursor, conn)
 
-        # 1.5. Watchdog de durée
+        # 1.5. Watchdog de durée (illimité si max_runtime_hours IS NULL; pause si préempté en file; reset à la reprise)
         cursor.execute('''
-            SELECT job_id, repo, branch, status, started_at, created_at, max_runtime_hours
+            SELECT job_id, repo, branch, status, started_at, runtime_anchor_at, created_at,
+                   max_runtime_hours, scheduling_priority, parallel_mode, preempt_count
             FROM jobs
             WHERE status IN ('running', 'assigned')
         ''')
         active_jobs = [dict(row) for row in cursor.fetchall()]
         for job in active_jobs:
             job_id = job['job_id']
-            max_hours = job['max_runtime_hours'] or 24.0
-            start_time_str = job['started_at'] or job['created_at']
-            if not start_time_str:
+            max_hours = job.get('max_runtime_hours')
+            if max_hours is None or float(max_hours) <= 0:
+                continue  # Unlimited runtime (e.g. extra_low without explicit MAX_RUNTIME_HOURS)
+            if job.get('parallel_mode'):
+                active_node_cnt = cursor.execute(
+                    "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND status IN ('running', 'preempting')",
+                    (job_id,),
+                ).fetchone()[0]
+                if active_node_cnt == 0:
+                    continue  # Paused while preempted/waiting for a free worker
+                anchor_str = job.get('runtime_anchor_at') or (
+                    job.get('started_at') if not (job.get('preempt_count') or 0) else None
+                )
+            else:
+                anchor_str = job.get('runtime_anchor_at') or (
+                    job.get('started_at') or job.get('created_at')
+                    if not (job.get('preempt_count') or 0) else None
+                )
+            if not anchor_str:
                 continue
             try:
-                start_t = datetime.strptime(start_time_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                start_t = datetime.strptime(anchor_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
                 now_utc = dt.datetime.now(dt.timezone.utc)
                 elapsed_seconds = (now_utc.replace(tzinfo=None) - start_t).total_seconds()
-                limit_seconds = (max_hours * 3600) + 300
+                limit_seconds = (float(max_hours) * 3600) + 300
                 if elapsed_seconds > limit_seconds:
                     expired_jobs.append(job_id)
             except Exception as ex:

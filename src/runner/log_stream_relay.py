@@ -28,7 +28,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Set
+import urllib.error
+import urllib.request
+from typing import Optional, Set
 
 DEFAULT_RELAY_BASE_URL = os.environ.get("CLUSTER_CI_PPNG_URL", "https://ppng.io").rstrip("/")
 DEFAULT_HEARTBEAT_INTERVAL = 10.0
@@ -359,6 +361,69 @@ def _control_loop(
             t.start()
 
 
+def _headnode_log_pump(
+    log_file: str,
+    headnode_url: str,
+    job_id: str,
+    initial_offset: int,
+    cluster_token: Optional[str],
+    watch_interval: float,
+    stop_event: threading.Event,
+    registry: ProcessRegistry,
+) -> None:
+    """Poll Headnode logs + status for a GHA-detached job until terminal state, then trigger clean shutdown."""
+    base = headnode_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {cluster_token}"} if cluster_token else {}
+    log_offset = max(0, int(initial_offset))
+
+    def _fetch_json(url: str) -> Optional[dict]:
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+
+    def _pull_logs() -> None:
+        nonlocal log_offset
+        data = _fetch_json(f"{base}/job_logs/{job_id}?offset={log_offset}")
+        if not isinstance(data, dict):
+            return
+        chunk = data.get("logs") or ""
+        new_off = data.get("offset")
+        if chunk:
+            with open(log_file, "a", encoding="utf-8", errors="replace") as handle:
+                handle.write(chunk)
+                handle.flush()
+        if isinstance(new_off, int) and new_off >= log_offset:
+            log_offset = new_off
+
+    os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+    with open(log_file, "a", encoding="utf-8"):
+        pass
+
+    while not stop_event.is_set():
+        _pull_logs()
+        st = _fetch_json(f"{base}/job_status/{job_id}")
+        if isinstance(st, dict) and st.get("status") in ("completed", "failed"):
+            # Brief pause so Headnode finishes syncing trailing worker logs before terminal trailer.
+            stop_event.wait(2.0)
+            _pull_logs()
+            term_status = st.get("status")
+            exit_code = st.get("exit_code")
+            if exit_code is None:
+                exit_code = 0 if term_status == "completed" else 1
+            with open(log_file, "a", encoding="utf-8") as handle:
+                handle.write(f"\n[CLUSTER-CI] JOB_TERMINAL status={term_status} exit_code={exit_code}\n")
+                handle.flush()
+            # Give active clients up to 3s to receive the terminal line before shutting down.
+            stop_event.wait(3.0)
+            stop_event.set()
+            registry.terminate_control()
+            return
+        stop_event.wait(watch_interval)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cluster-CI multi-PC ppng.io log stream relay")
     parser.add_argument("--log-file", required=True, help="Path to the delegation log file to stream")
@@ -367,6 +432,11 @@ def main() -> int:
     parser.add_argument("--heartbeat-interval", type=float, default=DEFAULT_HEARTBEAT_INTERVAL)
     parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     parser.add_argument("--max-initial-bytes", type=int, default=DEFAULT_MAX_INITIAL_BYTES)
+    parser.add_argument("--headnode-url", default=None, help="Optional Headnode URL for detached GHA-handoff relay mode")
+    parser.add_argument("--job-id", default=None, help="Cluster job ID when running in detached Headnode relay mode")
+    parser.add_argument("--initial-log-offset", type=int, default=0, help="Headnode log offset to resume from in detached mode")
+    parser.add_argument("--watch-interval", type=float, default=5.0, help="Headnode polling interval in detached mode")
+    parser.add_argument("--cleanup-log-file", action="store_true", help="Remove --log-file on clean exit (detached temp file)")
     args = parser.parse_args()
 
     if not CHANNEL_ID_RE.match(args.channel_id):
@@ -427,6 +497,25 @@ def main() -> int:
     t_legacy.start()
     t_ctl.start()
 
+    t_pump = None
+    if args.headnode_url and args.job_id:
+        t_pump = threading.Thread(
+            target=_headnode_log_pump,
+            args=(
+                args.log_file,
+                args.headnode_url,
+                args.job_id,
+                args.initial_log_offset,
+                os.environ.get("CLUSTER_TOKEN"),
+                max(1.0, float(args.watch_interval)),
+                stop_event,
+                registry,
+            ),
+            daemon=True,
+            name=f"headnode-pump-{args.job_id[:8]}",
+        )
+        t_pump.start()
+
     while not stop_event.is_set():
         stop_event.wait(0.5)
 
@@ -442,6 +531,13 @@ def main() -> int:
     registry.terminate_all()
     t_ctl.join(timeout=1.0)
     t_legacy.join(timeout=1.0)
+    if t_pump is not None:
+        t_pump.join(timeout=1.0)
+    if args.cleanup_log_file and os.path.exists(args.log_file):
+        try:
+            os.unlink(args.log_file)
+        except OSError:
+            pass
     return 0
 
 

@@ -260,7 +260,7 @@ class DockerRunner:
         res = subprocess.run(cmd, capture_output=True, text=True)
         return res.returncode
 
-    def stop_container(self, container_name: str, timeout: int = 10) -> int:
+    def stop_container(self, container_name: str, timeout: int = 25) -> int:
         res = subprocess.run(
             [self.docker_cmd, "stop", "-t", str(timeout), container_name],
             capture_output=True,
@@ -1346,6 +1346,7 @@ class BranchExecutor:
                     self.current_node = None
                     continue
 
+                preempt_record = None
                 if os.environ.get('IS_LOCAL') == '1':
                     from src.runner.local_workspace import restore_remote_node, runner_record_path
                     exact, directories, patterns = get_dag_stage_outputs(repo_dir=self.repo_dir)
@@ -1361,6 +1362,27 @@ class BranchExecutor:
                     temporary_record.write_text(json.dumps({'source': self.main_repo_dir,
                         'workspace': self.repo_dir, 'job_id': self.job_id, 'node': target_node}))
                     os.replace(temporary_record, record)
+                else:
+                    from src.runner.local_workspace import (
+                        declared_node_outputs,
+                        preempt_record_path,
+                        restore_preempt_checkpoint,
+                    )
+                    if declared_node_outputs(self.repo_dir, target_node, persist_only=True):
+                        if restore_preempt_checkpoint(
+                            self.repo_dir, self.job_id, target_node,
+                            self.headnode_url, self.cluster_token,
+                        ):
+                            logger.info("💾 Restored persist:true preemption checkpoint for stage '%s'", target_node)
+                        preempt_record = preempt_record_path(self.job_id, self.runner_id)
+                        preempt_record.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_rec = preempt_record.with_suffix('.tmp')
+                        tmp_rec.write_text(json.dumps({
+                            'workspace': self.repo_dir,
+                            'job_id': self.job_id,
+                            'node': target_node,
+                        }))
+                        os.replace(tmp_rec, preempt_record)
 
                 # 2. Vérification et rapatriement des dep_paths via W6
                 missing = self.fetch_missing_deps(
@@ -1403,6 +1425,8 @@ class BranchExecutor:
                 if os.environ.get('IS_LOCAL') == '1' and node_exit_code == 0:
                     from src.runner.local_workspace import preserve_runner_record
                     preserve_runner_record(record, self.headnode_url, self.cluster_token)
+                elif node_exit_code == 0 and preempt_record is not None:
+                    preempt_record.unlink(missing_ok=True)
 
                 if node_exit_code == 0:
                     # 4. Commit + push de dvc.lock et sorties non cachées via W5
@@ -1501,6 +1525,12 @@ class BranchExecutor:
                     if os.environ.get('IS_LOCAL') == '1':
                         from src.runner.local_workspace import preserve_runner_record
                         preserve_runner_record(record, self.headnode_url, self.cluster_token)
+                    elif preempt_record is not None:
+                        from src.runner.local_workspace import preserve_preempt_checkpoint
+                        try:
+                            preserve_preempt_checkpoint(preempt_record, self.headnode_url, self.cluster_token)
+                        except Exception as exc:
+                            logger.warning("Failed to preserve GitOps preemption checkpoint for %s: %s", target_node, exc)
 
                 self.current_node = None
 
@@ -1516,6 +1546,14 @@ class BranchExecutor:
                 # Physical stop precedes archival; failed handoff leaves both
                 # the private checkpoint archive and worktree available to retry.
                 preserve_runner_record(record, self.headnode_url, self.cluster_token)
+            else:
+                from src.runner.local_workspace import preempt_record_path, preserve_preempt_checkpoint
+                record = preempt_record_path(self.job_id, self.runner_id)
+                try:
+                    if preserve_preempt_checkpoint(record, self.headnode_url, self.cluster_token):
+                        logger.info("💾 Preserved persist:true preemption checkpoint on Headnode before worktree cleanup")
+                except Exception as exc:
+                    logger.warning("Failed to preserve GitOps preemption checkpoint for %s: %s", self.runner_id, exc)
             self.cleanup_worktree()
 
     def cleanup_worktree(self) -> None:

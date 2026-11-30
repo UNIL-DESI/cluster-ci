@@ -33,6 +33,8 @@ try:
         DB_RETENTION_PATHOLOGICAL_THRESHOLD_BYTES,
         DB_RETENTION_PATHOLOGICAL_DAYS,
         DEFAULT_SCHEDULING_PRIORITY,
+        PRIORITY_MAX_RUNTIME_LIMITS_HOURS,
+        resolve_max_runtime_hours,
     )
 except ImportError:
     from config.defaults import (
@@ -63,4 +65,6 @@ except ImportError:
         DB_RETENTION_PATHOLOGICAL_THRESHOLD_BYTES,
         DB_RETENTION_PATHOLOGICAL_DAYS,
         DEFAULT_SCHEDULING_PRIORITY,
+        PRIORITY_MAX_RUNTIME_LIMITS_HOURS,
+        resolve_max_runtime_hours,
     )

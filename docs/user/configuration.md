@@ -12,10 +12,9 @@ The file uses a simple `KEY=VALUE` format (one parameter per line). Lines starti
 # Hardware requirements
 REQUIRED_RAM=16GB
 REQUIRED_VRAM=24GB
-MAX_RUNTIME_HOURS=6
 
-# Optional: parallel DAG execution across workers
-PARALLEL_STAGES=true
+# Optional: custom runtime cap (default: 24h for high/normal, 48h for low, unlimited for extra_low)
+# MAX_RUNTIME_HOURS=6
 
 # Optional: restrict to specific workers
 ALLOWED_WORKERS=gb10-node1,gb10-node2
@@ -34,7 +33,7 @@ These parameters control resource allocation and job timeout.
 
 | Parameter | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `MAX_RUNTIME_HOURS` | **Yes** | — | Maximum allowed runtime in hours (1–24). The job is automatically killed if it exceeds this limit. |
+| `MAX_RUNTIME_HOURS` | No | `24` (`high`/`normal`), `48` (`low`), **unlimited** (`extra_low`) | Optional custom runtime cap in hours. Respected whenever explicitly set (ceilings: `≤ 24h` for `high`/`normal`, `≤ 48h` for `low`, no ceiling for `extra_low`). Paused while preempted in queue and automatically reset upon resume. |
 | `REQUIRED_CPUS` | No | `2` | Number of CPU cores allocated for execution (integer `>= 1`). Overridden by `meta.cluster.cpus`. |
 | `REQUIRED_GPUS` | No | `0` | Number of physical GPUs allocated (integer `>= 0`). Overridden by `meta.cluster.gpus`. |
 | `REQUIRED_RAM` | No | `10GB` | Minimum physical RAM required on the worker. Can also be passed via `--ram <GB>`. Overridden by `meta.cluster.ram_gb`. |

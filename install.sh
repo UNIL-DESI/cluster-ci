@@ -282,7 +282,7 @@ EOF
 #
 # REQUIRED_RAM: Contrainte de placement RAM (ex: 16GB). Défaut: 2GB.
 # REQUIRED_VRAM: Contrainte de placement VRAM GPU (ex: 24GB). Défaut: 0.
-# MAX_RUNTIME_HOURS: Durée maximale du job (max 24h). OBLIGATOIRE.
+# MAX_RUNTIME_HOURS: Optionnel (défaut selon priorité : 24h high/normal, 48h low, illimité extra_low).
 # EXPOSED_PORT: Port à exposer (ex: 8501). Active le routage pour une interface web.
 #
 # Liste ensuite les stages DVC à exécuter (un par ligne ou séparés par des espaces).
@@ -290,7 +290,7 @@ EOF
 # =========================================================================================
 REQUIRED_RAM=2GB
 REQUIRED_VRAM=0GB
-MAX_RUNTIME_HOURS=1
+# MAX_RUNTIME_HOURS=24
 
 EOF
         echo "✅ .cluster-ci file created."
@@ -400,9 +400,8 @@ stages:
 ```env
 REQUIRED_RAM=2GB
 REQUIRED_VRAM=24GB
-MAX_RUNTIME_HOURS=1
 ```
-- `MAX_RUNTIME_HOURS` (max 24) : **obligatoire**.
+- `MAX_RUNTIME_HOURS` : **optionnel** (ne pas le mettre par défaut ; défaut par priorité : `24h` en `high`/`normal`, `48h` en `low`, **illimité** en `extra_low` ; si renseigné explicitement, il est respecté dans la limite de la priorité).
 - `REQUIRED_RAM` : contrainte de placement RAM (défaut: 2GB).
 - `REQUIRED_VRAM` : contrainte de placement VRAM GPU (défaut: 0, pas de contrainte). Le scheduler n'assignera le job qu'à des workers disposant d'au moins cette quantité de VRAM.
 - `EXPOSED_PORT=<port>` : pour interfaces web (Gradio, Streamlit, TensorBoard).

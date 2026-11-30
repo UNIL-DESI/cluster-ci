@@ -509,15 +509,36 @@ def submit_job(headnode_url, repo, branch, gh_token=None, env_vars=None, commit_
         if match_ram:
             ram_req = float(match_ram.group(1))
 
-    # Parse MAX_RUNTIME_HOURS (Fail-Fast)
-    runtime_match = re.search(r'MAX_RUNTIME_HOURS\s*=\s*(\d+(?:\.\d+)?)', content)
-    if not runtime_match:
-        print("❌ Error: MAX_RUNTIME_HOURS is missing in .cluster-ci. This parameter is mandatory (max 24h).")
-        sys.exit(1)
+    # Parse PRIORITY / DEFAULT_PRIORITY first so MAX_RUNTIME_HOURS uses effective priority
+    job_priority = priority
+    if job_priority is not None:
+        job_priority = str(job_priority).strip().lower()
+        if job_priority not in ("high", "normal", "low", "extra_low"):
+            print(f"❌ Error: Invalid priority '{priority}'. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
+            sys.exit(1)
+    else:
+        prio_match = re.search(r'^\s*(?:DEFAULT_PRIORITY|PRIORITY)\s*=\s*(.+)', content, re.MULTILINE)
+        if prio_match:
+            raw_p = prio_match.group(1).split("#")[0].strip().strip('"\'').lower()
+            if raw_p in ("high", "normal", "low", "extra_low"):
+                job_priority = raw_p
+            else:
+                print(f"❌ Error: Invalid PRIORITY in .cluster-ci: {raw_p}. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
+                sys.exit(1)
+        else:
+            job_priority = "normal"
 
-    max_runtime = float(runtime_match.group(1))
-    if max_runtime <= 0 or max_runtime > 24:
-        print(f"❌ Error: MAX_RUNTIME_HOURS must be between 0 and 24 hours (found: {max_runtime}).")
+    # Parse MAX_RUNTIME_HOURS (optional: 24h default for high/normal, 48h for low, unlimited for extra_low)
+    runtime_match = re.search(r'^\s*MAX_RUNTIME_HOURS\s*=\s*([^\s#]+)', content, re.MULTILINE)
+    raw_runtime = runtime_match.group(1) if runtime_match else None
+    try:
+        from src.config.defaults import resolve_max_runtime_hours
+    except ImportError:
+        from defaults import resolve_max_runtime_hours
+    try:
+        max_runtime = resolve_max_runtime_hours(raw_runtime, job_priority)
+    except ValueError as exc:
+        print(f"❌ Error: {exc}")
         sys.exit(1)
 
     # Parse EXPOSED_PORT
@@ -560,25 +581,6 @@ def submit_job(headnode_url, repo, branch, gh_token=None, env_vars=None, commit_
     # Parse REQUIRED_STORAGE or REQUIRED_DISK (A16)
     storage_match = re.search(r'(?:REQUIRED_STORAGE|REQUIRED_DISK)\s*=\s*(\d+(?:\.\d+)?)(?:GB|G)?', content)
     storage_req = float(storage_match.group(1)) if storage_match else None
-
-    # Parse PRIORITY / DEFAULT_PRIORITY
-    job_priority = priority
-    if job_priority is not None:
-        job_priority = str(job_priority).strip().lower()
-        if job_priority not in ("high", "normal", "low", "extra_low"):
-            print(f"❌ Error: Invalid priority '{priority}'. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
-            sys.exit(1)
-    else:
-        prio_match = re.search(r'^\s*(?:DEFAULT_PRIORITY|PRIORITY)\s*=\s*(.+)', content, re.MULTILINE)
-        if prio_match:
-            raw_p = prio_match.group(1).split("#")[0].strip().strip('"\'').lower()
-            if raw_p in ("high", "normal", "low", "extra_low"):
-                job_priority = raw_p
-            else:
-                print(f"❌ Error: Invalid PRIORITY in .cluster-ci: {raw_p}. Must be 'high', 'normal', 'low', or 'extra_low'.", file=sys.stderr)
-                sys.exit(1)
-        else:
-            job_priority = "normal"
 
     # Parse PARALLEL_STAGES & execution planificateur W1 (v3)
     # Enabled automatically by default whenever dvc.yaml is present; opt-out with PARALLEL_STAGES=false|0.
@@ -661,7 +663,8 @@ def submit_job(headnode_url, repo, branch, gh_token=None, env_vars=None, commit_
         plan = run_planner_for_submission(target_repo_dir, stages=stages_req)
         print(f"✅ Planner generated plan successfully ({len(plan.get('nodes', []))} node(s)).")
 
-    submit_info = f"🚀 Submitting job for {repo}@{branch} (Priority: {job_priority}, RAM: {ram_req}GB, VRAM: {vram_req}GB, Timeout: {max_runtime}h, Custom App: {custom_web_app})"
+    timeout_label = "unlimited" if max_runtime is None else f"{max_runtime:g}h"
+    submit_info = f"🚀 Submitting job for {repo}@{branch} (Priority: {job_priority}, RAM: {ram_req}GB, VRAM: {vram_req}GB, Timeout: {timeout_label}, Custom App: {custom_web_app})"
     if is_local:
         submit_info += f" [Local Mode: {local_repo_path}]"
     if allowed_workers:
@@ -831,7 +834,27 @@ class NetworkRetryTracker:
         return is_exhausted, msg
 
 
-def wait_for_job(headnode_url, job_id, branch=None):
+def detect_gha_timeout_minutes(repo_dir=None):
+    """Detect timeout-minutes configured in .github/workflows/cluster-ci.yml (defaults to 1440 in GHA)."""
+    candidates = []
+    if repo_dir:
+        candidates.append(os.path.join(os.path.abspath(repo_dir), ".github", "workflows", "cluster-ci.yml"))
+    candidates.append(os.path.join(os.getcwd(), ".github", "workflows", "cluster-ci.yml"))
+    for wf_path in candidates:
+        if os.path.isfile(wf_path):
+            try:
+                with open(wf_path, "r", encoding="utf-8", errors="replace") as f:
+                    m = re.search(r"^\s*timeout-minutes\s*:\s*(\d+)", f.read(), re.MULTILINE)
+                if m:
+                    val = int(m.group(1))
+                    if val > 0:
+                        return val
+            except OSError:
+                pass
+    return 1440
+
+
+def wait_for_job(headnode_url, job_id, branch=None, repo_dir=None):
     """Polls the headnode for job status and streams logs from the worker."""
     if not headnode_url:
         print("Error: HEADNODE_URL is required to check job status.")
@@ -839,6 +862,10 @@ def wait_for_job(headnode_url, job_id, branch=None):
     print(f"⏳ Waiting for job {job_id} to complete...")
 
     is_draft_branch = branch and branch.startswith("cluster-draft/")
+    in_github_actions = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+    handoff_override = os.environ.get("CLUSTER_CI_GHA_HANDOFF_SECONDS")
+    gha_timeout_minutes = detect_gha_timeout_minutes(repo_dir)
+    wait_start_mono = time.monotonic()
 
     def signal_handler(sig, frame):
         token = os.environ.get("CLUSTER_TOKEN")
@@ -991,9 +1018,9 @@ def wait_for_job(headnode_url, job_id, branch=None):
                                     remaining_times = []
                                     for w in compatible_workers:
                                         active_job = w["active_job"]
-                                        started_at = active_job.get("started_at")
-                                        max_hours = active_job.get("max_runtime_hours", 24.0) or 24.0
-                                        if started_at:
+                                        started_at = active_job.get("runtime_anchor_at") or active_job.get("started_at")
+                                        max_hours = active_job.get("max_runtime_hours")
+                                        if started_at and max_hours:
                                             try:
                                                 from datetime import datetime
                                                 import datetime as dt
@@ -1035,7 +1062,8 @@ def wait_for_job(headnode_url, job_id, branch=None):
                                         duration_str = "running"
                                         remaining_str = "undetermined"
                                         started_at = active_job.get("started_at")
-                                        max_hours = active_job.get("max_runtime_hours", 24.0) or 24.0
+                                        anchor_at = active_job.get("runtime_anchor_at") or started_at
+                                        max_hours = active_job.get("max_runtime_hours")
                                         
                                         if started_at:
                                             try:
@@ -1055,14 +1083,19 @@ def wait_for_job(headnode_url, job_id, branch=None):
                                                     duration_str = f"{int(mins)}m {int(secs)}s"
                                                     
                                                 # Remaining time format
-                                                max_secs = max_hours * 3600
-                                                rem_secs = max(0.0, max_secs - elapsed_secs)
-                                                rem_mins, rem_secs = divmod(rem_secs, 60)
-                                                rem_hours, rem_mins = divmod(rem_mins, 60)
-                                                if rem_hours > 0:
-                                                    remaining_str = f"{int(rem_hours)}h {int(rem_mins)}m max"
+                                                if max_hours is None or float(max_hours) <= 0:
+                                                    remaining_str = "unlimited"
                                                 else:
-                                                    remaining_str = f"{int(rem_mins)}m max"
+                                                    anchor_t = datetime.strptime(anchor_at.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                                                    anchor_elapsed = (now_utc - anchor_t).total_seconds()
+                                                    max_secs = float(max_hours) * 3600
+                                                    rem_secs = max(0.0, max_secs - anchor_elapsed)
+                                                    rem_mins, rem_secs = divmod(rem_secs, 60)
+                                                    rem_hours, rem_mins = divmod(rem_mins, 60)
+                                                    if rem_hours > 0:
+                                                        remaining_str = f"{int(rem_hours)}h {int(rem_mins)}m max"
+                                                    else:
+                                                        remaining_str = f"{int(rem_mins)}m max"
                                             except Exception:
                                                 pass
                                                 
@@ -1293,6 +1326,56 @@ def wait_for_job(headnode_url, job_id, branch=None):
                 sys.stdout.flush()
                 last_status = status
 
+            # Controlled GHA timeout handoff: when a long job (e.g. extra_low unlimited or low 48h
+            # on a legacy 24h GHA workflow) approaches GHA's timeout-minutes limit, hand off the
+            # ppng.io live log relay to the Headnode and exit cleanly so GHA never kills the job.
+            if (in_github_actions or handoff_override) and status in ("pending", "assigned", "running"):
+                job_max_hours = job.get("max_runtime_hours")
+                needs_handoff = (
+                    job_max_hours is None
+                    or float(job_max_hours) <= 0
+                    or (float(job_max_hours) * 60.0) > max(1, gha_timeout_minutes - 5)
+                )
+                if needs_handoff:
+                    if handoff_override:
+                        handoff_after_s = max(1.0, float(handoff_override))
+                    else:
+                        handoff_after_s = max(60.0, (gha_timeout_minutes - 5) * 60.0)
+                    if (time.monotonic() - wait_start_mono) >= handoff_after_s:
+                        relay_sha = (
+                            os.environ.get("CALLER_COMMIT_SHA")
+                            or os.environ.get("GITHUB_SHA")
+                            or job.get("commit_hash")
+                            or ""
+                        )
+                        token = os.environ.get("CLUSTER_TOKEN")
+                        h_headers = {"Authorization": f"Bearer {token}"} if token else {}
+                        try:
+                            h_resp = requests.post(
+                                f"{headnode_url}/update_job_status",
+                                json={
+                                    "job_id": job_id,
+                                    "detach_gha": True,
+                                    "handoff_log_relay": bool(relay_sha),
+                                    "commit_sha": relay_sha,
+                                    "log_offset": log_offset,
+                                },
+                                headers=h_headers,
+                                timeout=10,
+                                allow_redirects=False,
+                            )
+                            h_resp.raise_for_status()
+                            print(
+                                f"\n[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER job_id={job_id} commit_sha={relay_sha}\n"
+                                f"🔄 GitHub Actions runner approaching its {gha_timeout_minutes} min limit. "
+                                f"Job {job_id} continues running uninterrupted on the cluster (live log relay handed off to Headnode).",
+                                flush=True,
+                            )
+                            time.sleep(2.0)
+                            return 0
+                        except Exception as handoff_err:
+                            sys.stderr.write(f"\n⚠️ GHA timeout handoff attempt failed (will retry): {handoff_err}\n")
+
         except requests.exceptions.RequestException as e:
             if log_retry_tracker.is_exhausted:
                 raise
@@ -1372,5 +1455,5 @@ if __name__ == '__main__':
         is_local=args.local, local_repo_path=local_repo_path, repo_dir=args.repo_dir,
         stages=args.stages, priority=args.priority
     )
-    exit_code = wait_for_job(args.headnode, job_id, branch=args.branch)
+    exit_code = wait_for_job(args.headnode, job_id, branch=args.branch, repo_dir=args.repo_dir)
     sys.exit(exit_code)
