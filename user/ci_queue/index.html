@@ -785,10 +785,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#timeout-watchdog" class="md-nav__link">
+  <a href="#timeout-watchdog-priority-aware-preemption-resetting" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Timeout Watchdog
+        Timeout Watchdog (Priority-Aware &amp; Preemption-Resetting)
       
     </span>
   </a>
@@ -1548,10 +1548,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#timeout-watchdog" class="md-nav__link">
+  <a href="#timeout-watchdog-priority-aware-preemption-resetting" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Timeout Watchdog
+        Timeout Watchdog (Priority-Aware &amp; Preemption-Resetting)
       
     </span>
   </a>
@@ -1738,6 +1738,7 @@
 <tr>
 <th style="text-align: left;">Priority</th>
 <th style="text-align: center;">Queue Rank</th>
+<th style="text-align: center;">Default Runtime Limit</th>
 <th style="text-align: left;">Can Preempt</th>
 <th style="text-align: left;">Can Be Preempted By</th>
 <th style="text-align: left;">Ideal Use Case</th>
@@ -1747,6 +1748,7 @@
 <tr>
 <td style="text-align: left;"><strong><code>high</code></strong></td>
 <td style="text-align: center;"><code>0</code></td>
+<td style="text-align: center;"><code>24 h</code> <em>(max 24 h)</em></td>
 <td style="text-align: left;"><code>extra_low</code> (first), <code>low</code></td>
 <td style="text-align: left;"><em>(Immune)</em></td>
 <td style="text-align: left;">Urgent deadlines, short validation runs.</td>
@@ -1754,6 +1756,7 @@
 <tr>
 <td style="text-align: left;"><strong><code>normal</code></strong> <em>(default)</em></td>
 <td style="text-align: center;"><code>1</code></td>
+<td style="text-align: center;"><code>24 h</code> <em>(max 24 h)</em></td>
 <td style="text-align: left;"><code>extra_low</code> only</td>
 <td style="text-align: left;"><em>(Immune)</em></td>
 <td style="text-align: left;">Standard research pipelines and iterative development.</td>
@@ -1761,6 +1764,7 @@
 <tr>
 <td style="text-align: left;"><strong><code>low</code></strong></td>
 <td style="text-align: center;"><code>2</code></td>
+<td style="text-align: center;"><code>48 h</code> <em>(max 48 h)</em></td>
 <td style="text-align: left;"><em>(None)</em></td>
 <td style="text-align: left;">Any <code>high</code> job <em>(when no other worker is free; immune after 5 preemptions)</em></td>
 <td style="text-align: left;">Overnight sweeps and secondary experiments.</td>
@@ -1768,6 +1772,7 @@
 <tr>
 <td style="text-align: left;"><strong><code>extra_low</code></strong></td>
 <td style="text-align: center;"><code>3</code></td>
+<td style="text-align: center;"><strong>Unlimited</strong> <em>(optional explicit cap)</em></td>
 <td style="text-align: left;"><em>(None)</em></td>
 <td style="text-align: left;">Any <code>normal</code> or <code>high</code> job <em>(when no other worker is free; always preemptible)</em></td>
 <td style="text-align: left;">Very long, resilient background jobs with regular checkpoints (<code>persist: true</code>).</td>
@@ -1788,11 +1793,16 @@
 <li><strong>Hardware Admissibility</strong>: The physical machine released by the victim must satisfy the hardware requirements of the requesting node.</li>
 </ol>
 </li>
-<li><strong>Graceful Eviction Protocol</strong>:<ol>
+<li><strong>Graceful Eviction &amp; Checkpoint Preservation Protocol</strong>:<ol>
 <li>The scheduler invokes <code>POST /api/worker/preempt_runner/&lt;runner_id&gt;</code>.</li>
-<li>The worker agent sends <code>SIGTERM</code> to the container process, granting a <strong>30-second graceful termination window</strong> to save checkpoints and intermediate artifacts (<code>src/scheduler/worker_agent.py</code>), followed by <code>SIGKILL</code> if still unresponsive.</li>
+<li>The worker agent sends <code>SIGTERM</code> (<code>docker stop -t 25</code> inside a <strong>35-second graceful termination window</strong>) so training scripts can flush their latest checkpoint (<code>src/scheduler/worker_agent.py</code>, <code>src/runner/branch_executor.py</code>), followed by <code>SIGKILL</code> if still unresponsive.</li>
+<li><strong>Cross-Worker Checkpoint Handoff (<code>persist: true</code>)</strong>:<ul>
+<li>In <code>--local</code> mode, all declared stage outputs are archived and uploaded to the Headnode (<code>_local_results/&lt;job_id&gt;</code>).</li>
+<li>In GitOps mode, any stage outputs declared with <code>persist: true</code> in <code>dvc.yaml</code> are archived and uploaded to the token-protected Headnode LAN (<code>_preempt_checkpoints/&lt;job_id&gt;</code>, never pushed to GitHub or DVC remote), automatically restored when the stage resumes (even on another worker), and purged upon job completion.</li>
+</ul>
+</li>
 <li>The preempted stage is immediately and transparently requeued to <code>ready</code> status with <code>preempt_count += 1</code>, <code>preempted_by = "&lt;job_id&gt;:&lt;node_name&gt;"</code>, and timestamp <code>preempted_at</code>.</li>
-<li><strong>Zero Penalty Guarantee</strong>: Preemption is not an error; it incurs no failure status, leaves <code>retry_count</code> and <code>attempt</code> intact, and leaves zero error codes.</li>
+<li><strong>Zero Penalty &amp; Timer Reset Guarantee</strong>: Preemption is not an error; it incurs no failure status, leaves <code>retry_count</code> and <code>attempt</code> intact, <strong>pauses the runtime watchdog while waiting in queue</strong>, and <strong>resets the runtime timer when execution resumes</strong>.</li>
 </ol>
 </li>
 </ul>
@@ -1804,8 +1814,13 @@
 3. <strong>Cluster Topology Penalty</strong>: Applies a slight penalty (-1) to the headnode to reserve it for scheduling and lightweight management.</p>
 <hr />
 <h2 id="7-runtime-limits-auto-cancellation">7. Runtime Limits &amp; Auto-Cancellation</h2>
-<h3 id="timeout-watchdog">Timeout Watchdog</h3>
-<p>Every job must specify <code>MAX_RUNTIME_HOURS</code> in its <code>.cluster-ci</code> file (maximum: 24 hours). If your job exceeds this limit, it is automatically terminated.</p>
+<h3 id="timeout-watchdog-priority-aware-preemption-resetting">Timeout Watchdog (Priority-Aware &amp; Preemption-Resetting)</h3>
+<p><code>MAX_RUNTIME_HOURS</code> in <code>.cluster-ci</code> is <strong>optional</strong> (omit it by default so priority-based defaults apply):
+* <strong><code>high</code> / <code>normal</code></strong>: defaults to <strong>24 h</strong> (explicit <code>MAX_RUNTIME_HOURS</code> allowed up to <code>24</code>).
+* <strong><code>low</code></strong>: defaults to <strong>48 h</strong> (explicit <code>MAX_RUNTIME_HOURS</code> allowed up to <code>48</code>).
+* <strong><code>extra_low</code></strong>: <strong>unlimited by default</strong> (explicit <code>MAX_RUNTIME_HOURS</code> is respected if set, with no upper ceiling; <code>unlimited</code> / <code>none</code> / <code>0</code> also disable the cap).
+* <strong>Preemption Pause &amp; Reset</strong>: Time spent waiting in the queue after preemption is never billed against <code>MAX_RUNTIME_HOURS</code>, and the watchdog clock resets automatically when the preempted job/stage resumes.
+* <strong>Unlimited GitOps Past GitHub Actions Runner Timeout</strong>: For long <code>low</code> (&gt;24 h) and unlimited <code>extra_low</code> GitOps jobs, <code>.github/workflows/cluster-ci.yml</code> uses <code>timeout-minutes: 7200</code> (5 days), and 5 minutes before any GHA timeout (including on legacy 24 h workflow files) <code>submit_job.py</code> automatically hands off the live <code>ppng.io</code> log relay to the Headnode and detaches GHA cleanly so the cluster job runs indefinitely without interruption.</p>
 <h3 id="dashboard-cancellation">Dashboard Cancellation</h3>
 <p>You can cancel an active job from the <a href="../dashboard/">Dashboard</a> by clicking <strong>Stop</strong>. All assigned workers release their containers and reclaim GPU memory within seconds.</p>
 <h3 id="auto-cancellation-on-new-submissions">Auto-Cancellation on New Submissions</h3>

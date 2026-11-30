@@ -1398,16 +1398,15 @@
 <div class="language-ini highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Hardware requirements</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="na">REQUIRED_RAM</span><span class="o">=</span><span class="s">16GB</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="na">REQUIRED_VRAM</span><span class="o">=</span><span class="s">24GB</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="na">MAX_RUNTIME_HOURS</span><span class="o">=</span><span class="s">6</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="c1"># Optional: parallel DAG execution across workers</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="na">PARALLEL_STAGES</span><span class="o">=</span><span class="s">true</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="c1"># Optional: restrict to specific workers</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="na">ALLOWED_WORKERS</span><span class="o">=</span><span class="s">gb10-node1,gb10-node2</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="c1"># Optional: run only specific DVC stages (classic mode)</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="na">STAGES</span><span class="o">=</span><span class="s">train</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># Optional: custom runtime cap (default: 24h for high/normal, 48h for low, unlimited for extra_low)</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="c1"># MAX_RUNTIME_HOURS=6</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="c1"># Optional: restrict to specific workers</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="na">ALLOWED_WORKERS</span><span class="o">=</span><span class="s">gb10-node1,gb10-node2</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># Optional: run only specific DVC stages (classic mode)</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="na">STAGES</span><span class="o">=</span><span class="s">train</span>
 </span></code></pre></div>
 <hr />
 <h2 id="parameter-reference">Parameter Reference</h2>
@@ -1425,9 +1424,9 @@
 <tbody>
 <tr>
 <td style="text-align: left;"><code>MAX_RUNTIME_HOURS</code></td>
-<td style="text-align: left;"><strong>Yes</strong></td>
-<td style="text-align: left;">—</td>
-<td style="text-align: left;">Maximum allowed runtime in hours (1–24). The job is automatically killed if it exceeds this limit.</td>
+<td style="text-align: left;">No</td>
+<td style="text-align: left;"><code>24</code> (<code>high</code>/<code>normal</code>), <code>48</code> (<code>low</code>), <strong>unlimited</strong> (<code>extra_low</code>)</td>
+<td style="text-align: left;">Optional custom runtime cap in hours. Respected whenever explicitly set (ceilings: <code>≤ 24h</code> for <code>high</code>/<code>normal</code>, <code>≤ 48h</code> for <code>low</code>, no ceiling for <code>extra_low</code>). Paused while preempted in queue and automatically reset upon resume.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><code>REQUIRED_CPUS</code></td>

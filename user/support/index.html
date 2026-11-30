@@ -1661,7 +1661,7 @@
 <td style="text-align: left;"><strong>-15 / -1</strong></td>
 <td style="text-align: left;"><strong>Forced Cancellation</strong></td>
 <td style="text-align: left;">The job was terminated by a signal. Typically caused by: local Ctrl+C interrupt, clicking "Stop" on the dashboard, or exceeding <code>MAX_RUNTIME_HOURS</code>.</td>
-<td style="text-align: left;">1. If it timed out, increase <code>MAX_RUNTIME_HOURS</code> in <code>.cluster-ci</code> (maximum 24h).<br>2. If cancelled manually, resubmit a clean execution run.</td>
+<td style="text-align: left;">1. If it timed out, increase <code>MAX_RUNTIME_HOURS</code> (up to 24h for <code>high</code>/<code>normal</code>, 48h for <code>low</code>) or omit it and use <code>--priority extra_low</code> (unlimited).<br>2. If cancelled manually, resubmit a clean execution run.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>-99</strong></td>
