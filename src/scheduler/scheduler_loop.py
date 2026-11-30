@@ -2215,35 +2215,53 @@ def schedule_iteration():
     # 3.3 Répartition équitable des machines supplémentaires aux jobs parallèles (Packing A11 + W11)
     # Les machines supplémentaires sont allouées en priorité aux jobs ayant le moins de machines.
     # Le headnode n'est attribué comme machine supplémentaire que si aucune autre machine ne convient.
-    # Les workers déjà assignés comme home_worker ou pour un job classique ne sont pas redistribués comme machines supplémentaires.
-    busy_home_or_classic = set()
+    # Les workers déjà occupés par un job classique sont exclus ; les home_workers d'autres jobs
+    # parallèles ne peuvent être partagés que si un job de priorité supérieure peut y packer ou
+    # pour débloquer un nœud orphelin/affamé impossible à exécuter sur ses workers actifs actuels.
+    classic_busy = set()
+    worker_owner_priorities = {}
     with get_db_conn() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT home_worker FROM jobs WHERE status IN ('assigned', 'running') AND home_worker IS NOT NULL")
+        cursor.execute("""
+            SELECT job_id, home_worker, active_workers, scheduling_priority
+            FROM jobs
+            WHERE status IN ('assigned', 'running') AND parallel_mode = 1
+        """)
         for r in cursor.fetchall():
-            if r[0]: busy_home_or_classic.add(r[0])
+            prio_rank = get_priority_rank(r["scheduling_priority"] or "normal")
+            wids = set()
+            if r["home_worker"]:
+                wids.add(r["home_worker"])
+            try:
+                for aw in json.loads(r["active_workers"] or "[]"):
+                    if aw:
+                        wids.add(aw)
+            except Exception:
+                pass
+            for wid in wids:
+                worker_owner_priorities.setdefault(wid, []).append((r["job_id"], prio_rank))
         cursor.execute("SELECT worker_id FROM jobs WHERE status IN ('assigned', 'running') AND (parallel_mode = 0 OR parallel_mode IS NULL) AND worker_id IS NOT NULL")
         for r in cursor.fetchall():
-            if r[0]: busy_home_or_classic.add(r[0])
-
-    already_assigned_extra = set()
-    for act_list in job_active_map.values():
-        for wid in act_list:
-            already_assigned_extra.add(wid)
+            if r[0]:
+                classic_busy.add(r[0])
 
     available_extra_workers = [
         w for w in workers
-        if w["worker_id"] not in busy_home_or_classic and w["worker_id"] not in already_assigned_extra
+        if w["worker_id"] not in classic_busy
     ]
     available_extra_workers.sort(key=lambda w: get_worker_placement_priority(w), reverse=True)
 
     workers_by_id = {w["worker_id"]: w for w in workers}
 
     for w in list(available_extra_workers):
+        wid = w["worker_id"]
+        other_owners = worker_owner_priorities.get(wid, [])
         eligible_jobs = []
         for p_job in parallel_jobs:
             jid = p_job["job_id"]
             current_active = job_active_map.get(jid, [])
+            if wid in current_active:
+                continue
             max_workers_ceiling = int(os.environ.get("CLUSTER_CI_MAX_WORKERS_PER_JOB", os.environ.get("MAX_WORKERS_PER_JOB", MAX_WORKERS_PER_JOB)))
             if len(current_active) >= max_workers_ceiling:
                 continue
@@ -2256,7 +2274,7 @@ def schedule_iteration():
                 cursor.execute('SELECT resources, dep_paths FROM job_nodes WHERE job_id = ? AND status = "ready"', (jid,))
                 ready_rows = cursor.fetchall()
 
-            w_alloc = allocated_map[w["worker_id"]]
+            w_alloc = allocated_map[wid]
             admissible_ready_nodes = []
             for rr in ready_rows:
                 node_res = dict(json.loads(rr["resources"]) if rr["resources"] else {}, job_id=jid)
@@ -2266,19 +2284,26 @@ def schedule_iteration():
             if not admissible_ready_nodes:
                 continue
 
-            if len(current_active) >= parallelizable_count:
-                has_orphan_node = False
-                for node_res in admissible_ready_nodes:
-                    can_active_run = any(
-                        workers_by_id.get(act_wid) is not None and
-                        is_worker_admissible_for_node(workers_by_id[act_wid], node_res, allocated=None)
-                        for act_wid in current_active
-                    )
-                    if not can_active_run:
-                        has_orphan_node = True
-                        break
-                if not has_orphan_node:
+            has_orphan_node = False
+            for node_res in admissible_ready_nodes:
+                can_active_run = any(
+                    workers_by_id.get(act_wid) is not None and
+                    is_worker_admissible_for_node(workers_by_id[act_wid], node_res, allocated=allocated_map.get(act_wid))
+                    for act_wid in current_active
+                )
+                if not can_active_run:
+                    has_orphan_node = True
+                    break
+
+            other_distinct = [(o_jid, o_rank) for o_jid, o_rank in other_owners if o_jid != jid]
+            if other_distinct:
+                p_rank = get_priority_rank(p_job.get("scheduling_priority") or "normal")
+                strictly_higher_prio = all(p_rank < o_rank for _, o_rank in other_distinct)
+                if not strictly_higher_prio and not has_orphan_node:
                     continue
+
+            if len(current_active) >= parallelizable_count and not has_orphan_node:
+                continue
 
             eligible_jobs.append((p_job, current_active))
 

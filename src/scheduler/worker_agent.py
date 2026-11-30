@@ -1194,11 +1194,18 @@ def poll_for_job():
     try:
         params = {}
         with job_lock:
-            active_ids = list({ex["job_id"] for ex in active_executors.values() if ex.get("job_id")})
+            active_counts = {}
+            for ex in active_executors.values():
+                jid = ex.get("job_id")
+                if jid:
+                    active_counts[jid] = active_counts.get(jid, 0) + 1
+            active_ids = list(active_counts.keys())
             if current_job_id and current_job_id not in active_ids:
                 active_ids.append(current_job_id)
+                active_counts[current_job_id] = active_counts.get(current_job_id, 0) + 1
         if active_ids:
             params["active_jobs"] = ",".join(active_ids)
+            params["active_job_counts"] = ",".join(f"{jid}:{cnt}" for jid, cnt in active_counts.items())
         resp = requests.get(f"{HEADNODE_URL}/worker_poll/{WORKER_ID}", params=params, headers=get_headers(), timeout=10, allow_redirects=False)
         resp.raise_for_status()
         data = resp.json()

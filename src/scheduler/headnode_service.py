@@ -1551,9 +1551,21 @@ def worker_poll(worker_id):
     """
     active_jobs_param = request.args.get("active_jobs", "")
     active_jobs_from_worker = set(j.strip() for j in active_jobs_param.split(",") if j.strip())
+    active_job_counts_param = request.args.get("active_job_counts", "")
+    active_job_counts = {}
+    for entry in active_job_counts_param.split(","):
+        if ":" in entry:
+            jid_part, cnt_part = entry.rsplit(":", 1)
+            jid_part = jid_part.strip()
+            if jid_part and cnt_part.strip().isdigit():
+                active_job_counts[jid_part] = int(cnt_part.strip())
 
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        cursor.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,))
+        worker_row_obj = cursor.fetchone()
+        worker_row = dict(worker_row_obj) if worker_row_obj else None
+        worker_alloc = get_worker_allocated_resources(conn, worker_id) if worker_row else None
         cursor.execute('''
             SELECT j.* FROM jobs j
             WHERE (
@@ -1583,12 +1595,32 @@ def worker_poll(worker_id):
             if j_id in active_jobs_from_worker:
                 if not is_parallel:
                     continue
-                # Vérifier s'il reste des nœuds prêts à exécuter pour ce job
-                cursor.execute("SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND status = 'ready'", (j_id,))
-                ready_row = cursor.fetchone()
-                ready_count = ready_row[0] if ready_row else 0
-                if ready_count == 0:
+                # Prevent runner fork-bombing: never spawn an extra runner for the same job
+                # on this worker if at least one runner for this job is still bootstrapping
+                # (e.g. downloading a local archive) or idle in action='wait'.
+                active_runners_for_job = active_job_counts.get(j_id, 1)
+                cursor.execute(
+                    "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND worker_id = ? AND status = 'running'",
+                    (j_id, worker_id)
+                )
+                running_on_worker = cursor.fetchone()[0]
+                if active_runners_for_job > running_on_worker:
                     continue
+                # Also verify there is at least one ready node actually admissible on this worker now.
+                cursor.execute("SELECT resources FROM job_nodes WHERE job_id = ? AND status = 'ready'", (j_id,))
+                ready_rows = cursor.fetchall()
+                if not ready_rows:
+                    continue
+                if worker_row is not None:
+                    has_admissible_ready = False
+                    for rr in ready_rows:
+                        n_res = json.loads(rr["resources"]) if rr["resources"] else {}
+                        n_res.setdefault("job_id", j_id)
+                        if is_worker_admissible_for_node(worker_row, n_res, allocated=worker_alloc):
+                            has_admissible_ready = True
+                            break
+                    if not has_admissible_ready:
+                        continue
             selected_job = job_dict
             break
 

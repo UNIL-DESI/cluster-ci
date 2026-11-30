@@ -315,31 +315,57 @@ docker rm -f "${MAIN_CONTAINER_NAME}" "${VIEWER_CONTAINER_NAME}" 2>/dev/null || 
 # Orphan cleanup uses job/container identity; co-resident viewers are not stale.
 
 if [ "$IS_LOCAL" = "1" ]; then
-    log_info "[LOCAL MODE] Bypassing Git operations. Downloading source archive from Headnode..."
+    log_info "[LOCAL MODE] Bypassing Git operations. Preparing local source snapshot..."
     mkdir -p "$BASE_DIR/$REPO_WORK_DIR"
     cd "$BASE_DIR/$REPO_WORK_DIR"
 
-    LOCAL_SOURCE_ARCHIVE=$(mktemp /tmp/cluster-ci-src-XXXXXX.tar.gz)
-    log_info "[LOCAL MODE] Downloading code archive from $HEADNODE_URL/api/jobs/$JOB_ID/download_code..."
-    if [ -n "$CLUSTER_TOKEN" ]; then
-        curl -s -f -H "Authorization: Bearer $CLUSTER_TOKEN" \
-             "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
-    else
-        curl -s -f "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
-    fi
+    EXISTING_LOCAL_SOURCE="$BASE_DIR/$REPO_WORK_DIR/.cluster-ci-local/jobs/$JOB_ID/source"
+    LOCAL_INIT_LOCK="/tmp/cluster-ci-local-init-${JOB_ID}.lock"
 
     if [ "$CLUSTER_CI_PARALLEL_MODE" = "1" ]; then
-        LOCAL_SOURCE_DIR=$(python3 "$BASE_DIR/src/runner/local_workspace.py" \
-            --archive "$LOCAL_SOURCE_ARCHIVE" --repo-dir "$(pwd)" --job-id "$JOB_ID")
+        exec 9>"$LOCAL_INIT_LOCK"
+        flock 9
+        if [ -d "$EXISTING_LOCAL_SOURCE/.git" ]; then
+            log_info "[LOCAL MODE] Reusing already-extracted local snapshot at $EXISTING_LOCAL_SOURCE."
+            LOCAL_SOURCE_DIR="$EXISTING_LOCAL_SOURCE"
+        else
+            LOCAL_SOURCE_ARCHIVE=$(mktemp /tmp/cluster-ci-src-XXXXXX.tar.gz)
+            log_info "[LOCAL MODE] Downloading code archive from $HEADNODE_URL/api/jobs/$JOB_ID/download_code..."
+            if [ -n "$CLUSTER_TOKEN" ]; then
+                curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
+                     -H "Authorization: Bearer $CLUSTER_TOKEN" \
+                     "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
+            else
+                curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
+                     "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
+            fi
+            LOCAL_SOURCE_DIR=$(python3 "$BASE_DIR/src/runner/local_workspace.py" \
+                --archive "$LOCAL_SOURCE_ARCHIVE" --repo-dir "$(pwd)" --job-id "$JOB_ID")
+            rm -f "$LOCAL_SOURCE_ARCHIVE"
+            LOCAL_SOURCE_ARCHIVE=""
+        fi
+        flock -u 9
+        exec 9>&-
         cd "$LOCAL_SOURCE_DIR"
         # A private real revision is used internally; the dashboard keeps its
         # local-* identity and no remote is configured on this snapshot repo.
         export CALLER_COMMIT_SHA=$(git rev-parse HEAD)
     else
+        LOCAL_SOURCE_ARCHIVE=$(mktemp /tmp/cluster-ci-src-XXXXXX.tar.gz)
+        log_info "[LOCAL MODE] Downloading code archive from $HEADNODE_URL/api/jobs/$JOB_ID/download_code..."
+        if [ -n "$CLUSTER_TOKEN" ]; then
+            curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
+                 -H "Authorization: Bearer $CLUSTER_TOKEN" \
+                 "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
+        else
+            curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
+                 "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
+        fi
         log_info "[LOCAL MODE] Extracting source archive..."
         tar -xzf "$LOCAL_SOURCE_ARCHIVE" -C .
+        rm -f "$LOCAL_SOURCE_ARCHIVE"
+        LOCAL_SOURCE_ARCHIVE=""
     fi
-    rm -f "$LOCAL_SOURCE_ARCHIVE"
 
     # Initialize minimal git repo for DVC compatibility
     if [ ! -d ".git" ]; then
