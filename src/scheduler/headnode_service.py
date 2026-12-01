@@ -3113,6 +3113,19 @@ def get_worker_queues(conn=None, target_worker_id=None):
 
         node_rows.sort(key=_node_sort)
 
+        # Resolve unfinished upstream DAG dependencies for pending nodes so the dashboard
+        # can distinguish truly runnable (`ready`) items from DAG-blocked (`pending`) items.
+        node_statuses_by_job = {}
+        active_job_ids = sorted({n["job_id"] for n in node_rows if n.get("job_id")})
+        if active_job_ids:
+            placeholders = ",".join(["?"] * len(active_job_ids))
+            cursor.execute(
+                f"SELECT job_id, node_name, status FROM job_nodes WHERE job_id IN ({placeholders})",
+                active_job_ids,
+            )
+            for sr in cursor.fetchall():
+                node_statuses_by_job.setdefault(sr["job_id"], {})[sr["node_name"]] = sr["status"]
+
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         queues = {w["worker_id"]: [] for w in workers}
 
@@ -3173,6 +3186,21 @@ def get_worker_queues(conn=None, target_worker_id=None):
                     except Exception:
                         wait_s = 0.0
 
+                waiting_on = []
+                if n.get("status") == "pending":
+                    raw_deps = n.get("deps")
+                    try:
+                        deps_list = json.loads(raw_deps) if isinstance(raw_deps, str) else (raw_deps or [])
+                    except Exception:
+                        deps_list = []
+                    if isinstance(deps_list, list):
+                        job_st_map = node_statuses_by_job.get(n["job_id"], {})
+                        waiting_on = [
+                            str(dep)
+                            for dep in deps_list
+                            if job_st_map.get(str(dep)) not in ("done", "skipped")
+                        ]
+
                 queues[w_id].append({
                     "stage": n["node_name"],
                     "node_name": n["node_name"],
@@ -3181,6 +3209,7 @@ def get_worker_queues(conn=None, target_worker_id=None):
                     "job_id": n["job_id"],
                     "job_id_short": (n["job_id"] or "")[:8],
                     "status": n["status"],
+                    "waiting_on": waiting_on,
                     "scheduling_priority": n.get("scheduling_priority") or "normal",
                     "preempt_count": int(n.get("preempt_count") or 0),
                     "username": n.get("username") or "",
