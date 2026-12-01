@@ -1238,6 +1238,34 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#11-shared-lab-governance-co-administration-protocol" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Shared Lab Governance &amp; Co-Administration Protocol
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="11. Shared Lab Governance &amp; Co-Administration Protocol">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#access-lifecycle-for-external-collaborators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Access Lifecycle for External Collaborators
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1963,6 +1991,34 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#11-shared-lab-governance-co-administration-protocol" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Shared Lab Governance &amp; Co-Administration Protocol
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="11. Shared Lab Governance &amp; Co-Administration Protocol">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#access-lifecycle-for-external-collaborators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Access Lifecycle for External Collaborators
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2010,7 +2066,7 @@
 <h3 id="architecture-of-the-4-real-systemd-services">Architecture of the 4 Real Systemd Services</h3>
 <p>Cluster-CI infrastructure is decoupled into 4 dedicated systemd units:</p>
 <ol>
-<li><strong><code>cluster-scheduler.service</code></strong>: Hosts the Flask/FastAPI REST API on the Headnode (<code>src/scheduler/headnode_service.py</code>), handling job submissions, health checks, log queries, and the Web Dashboard.</li>
+<li><strong><code>cluster-scheduler.service</code></strong>: Hosts the Flask REST API on the Headnode (<code>src/scheduler/headnode_service.py</code>), handling job submissions, health checks, log queries, and the Web Dashboard.</li>
 <li><strong><code>cluster-scheduler-loop.service</code></strong>: Runs the decoupled, autonomous scheduling and preemption evaluation engine (<code>src/scheduler/scheduler_loop.py</code>), ranking jobs every 5 seconds.</li>
 <li><strong><code>cluster-runner-manager.service</code></strong>: Manages ephemeral GitHub Actions self-hosted runners (<code>src/scheduler/runner_manager.py</code>), auto-healing hung or cancelled slots.</li>
 <li><strong><code>cluster-worker.service</code></strong>: The worker execution daemon (<code>src/scheduler/worker_agent.py</code>), deployed on dedicated compute nodes (<code>HEC45801</code>, <code>HEC45803</code>) and in dual-mode on the Headnode (<code>isipol09</code>).</li>
@@ -2268,6 +2324,27 @@
 </tr>
 </tbody>
 </table>
+<hr />
+<h2 id="11-shared-lab-governance-co-administration-protocol">11. Shared Lab Governance &amp; Co-Administration Protocol</h2>
+<p>To guarantee high operational availability, fair compute sharing, and operational continuity across the AAIL research lab, cluster administration operates under a complementary co-administration protocol between <strong>Henri Jamet</strong> and <strong>Johannes David</strong> (under the faculty delegation of <strong>Prof. Yash Raj Shrestha</strong>):</p>
+<ul>
+<li><strong>Henri Jamet (Platform Architecture &amp; User Operations)</strong>:<ul>
+<li><strong>User Onboarding &amp; Support</strong>: Single Point of Contact (SPOC) for user onboarding, GitHub organization access (<code>UNIL-DESI</code>), repository provisioning, and daily troubleshooting via the <strong>DESI - Compute &amp; Clusters</strong> Microsoft Teams channel.</li>
+<li><strong>Orchestrator &amp; Scheduling Governance</strong>: Maintains scheduler algorithms (<code>scheduling_order.py</code>, <code>scheduler_loop.py</code>), the 4-level priority and preemption engine (<code>extra_low</code>, <code>low</code>, <code>normal</code>, <code>high</code>), and zero-disruption deployments (<code>cluster-update --hot</code>).</li>
+</ul>
+</li>
+<li><strong>Johannes David (System Infrastructure &amp; Hardware Co-Administration)</strong>:<ul>
+<li><strong>Physical Infrastructure Co-Administration</strong>: Full administrative and root access across cluster compute nodes (<code>isipol09</code>, <code>HEC45801</code>, <code>HEC45803</code>).</li>
+<li><strong>NVIDIA CDI &amp; Driver Persistence</strong>: Maintenance of the NVIDIA Container Device Interface (CDI) configuration and host driver services (<code>nvidia-cdi-refresh.service</code>).</li>
+<li><strong>Local Data Isolation</strong>: Supervision of <code>--local</code> execution and local mount isolation for confidential datasets.</li>
+<li><strong>Operational Continuity</strong>: Mutual failover administration for cluster upgrades (<code>cluster-update --hot</code> / <code>--queue</code> / <code>--force</code>).</li>
+</ul>
+</li>
+</ul>
+<h3 id="access-lifecycle-for-external-collaborators">Access Lifecycle for External Collaborators</h3>
+<ul>
+<li>External research collaborators are granted cluster access on a renewable 6-month cycle, extended upon request via the <strong>DESI - Compute &amp; Clusters</strong> Teams channel or email (<code>henri.jamet@unil.ch</code>).</li>
+</ul>
 
 
 

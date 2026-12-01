@@ -1824,7 +1824,7 @@
 <h3 id="dashboard-cancellation">Dashboard Cancellation</h3>
 <p>You can cancel an active job from the <a href="../dashboard/">Dashboard</a> by clicking <strong>Stop</strong>. All assigned workers release their containers and reclaim GPU memory within seconds.</p>
 <h3 id="auto-cancellation-on-new-submissions">Auto-Cancellation on New Submissions</h3>
-<p>Cluster-CI prevents resource waste by automatically canceling superseded runs (<code>src/headnode/headnode_service.py:914-975</code>):</p>
+<p>Cluster-CI prevents resource waste by automatically canceling superseded runs (<code>src/scheduler/headnode_service.py</code>):</p>
 <ul>
 <li><strong>Draft Branches (<code>cluster-draft/*</code>)</strong>: Enforces <strong>cross-repository single-run semantics</strong> per researcher. Pushing a new draft commit automatically cancels any older active executions (pending, assigned, running) owned by that user across all repositories.</li>
 <li><strong>Local Drafts (<code>local-draft/*</code>)</strong>: Automatically cancels older active local runs owned by the same user.</li>

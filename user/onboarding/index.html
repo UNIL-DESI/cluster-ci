@@ -610,6 +610,56 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-lab-etiquette-fair-share-preemption-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Lab Etiquette, Fair-Share &amp; Preemption Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Lab Etiquette, Fair-Share &amp; Preemption Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#mandatory-orchestrator-dvc-first-workflow-no-direct-gpu-bypass" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mandatory Orchestrator &amp; DVC-First Workflow (No Direct GPU Bypass)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#choosing-the-right-priority-extra_low-low-normal-high" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing the Right Priority (extra_low, low, normal, high)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#stage-granularity-checkpointing-for-preemption-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stage Granularity &amp; Checkpointing for Preemption Resilience
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1441,6 +1491,56 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-lab-etiquette-fair-share-preemption-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Lab Etiquette, Fair-Share &amp; Preemption Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Lab Etiquette, Fair-Share &amp; Preemption Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#mandatory-orchestrator-dvc-first-workflow-no-direct-gpu-bypass" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mandatory Orchestrator &amp; DVC-First Workflow (No Direct GPU Bypass)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#choosing-the-right-priority-extra_low-low-normal-high" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing the Right Priority (extra_low, low, normal, high)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#stage-granularity-checkpointing-for-preemption-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stage Granularity &amp; Checkpointing for Preemption Resilience
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1572,6 +1672,24 @@
 <li><strong>Dashboard Monitoring</strong>: Follow progress, stage status, GPU telemetry, and live logs anytime on the <strong><a href="http://130.223.73.209:5000/">Web Dashboard</a></strong> (VPN required).</li>
 <li><strong>Retrieve Results Later</strong>: Retrieve your metrics, plots, and <code>dvc.lock</code> via <code>cluster-run attach</code>, <code>cluster-run sync [run_id]</code>, or <code>git pull --rebase origin &lt;branch&gt;</code>.</li>
 </ul>
+<hr />
+<h2 id="6-lab-etiquette-fair-share-preemption-resilience">6. Lab Etiquette, Fair-Share &amp; Preemption Resilience</h2>
+<p>To maintain a productive, reproducible, and equitable research environment across all cluster users, observe the following operational rules:</p>
+<h3 id="mandatory-orchestrator-dvc-first-workflow-no-direct-gpu-bypass">Mandatory Orchestrator &amp; DVC-First Workflow (No Direct GPU Bypass)</h3>
+<p>All compute and GPU workloads must be submitted through the Cluster-CI orchestrator using <code>cluster-run</code> or Git automation tags (<code>cluster-run</code>, <code>cluster-run-skip-code</code>).
+* <strong>No Direct SSH GPU Execution</strong>: Bypassing the scheduler via interactive SSH sessions or background <code>tmux</code> jobs on compute nodes (<code>isipol09</code>, <code>HEC45801</code>, <code>HEC45803</code>) breaks hardware telemetry accounting and risks OOM-killing concurrently scheduled jobs.
+* <strong>Reproducibility via <code>dvc.yaml</code></strong>: Wrapping every computation in DVC stages ensures automatic artifact caching, P2P transfer, and full commit-level provenance.</p>
+<h3 id="choosing-the-right-priority-extra_low-low-normal-high">Choosing the Right Priority (<code>extra_low</code>, <code>low</code>, <code>normal</code>, <code>high</code>)</h3>
+<p>Select the priority matching your workload in <code>.cluster-ci</code> (<code>PRIORITY=...</code>) or via <code>cluster-run --priority &lt;level&gt;</code>:
+* <strong><code>normal</code> (Default, 24 h max)</strong>: Standard priority for everyday research runs and iterative development. Immune to other <code>normal</code> jobs and can preempt <code>extra_low</code> stages when no worker is free.
+* <strong><code>high</code> (24 h max)</strong>: Reserved for urgent conference deadlines or quick validation runs. When no eligible worker is free, a <code>high</code> job can preempt running <code>extra_low</code> (first) or <code>low</code> stages across all users, <strong>including your own lower-priority jobs</strong>.
+* <strong><code>low</code> (48 h max)</strong>: Recommended for overnight hyperparameter sweeps and non-urgent baselines. Immune to <code>normal</code> jobs, preemptible by <code>high</code> jobs when the cluster is full, and automatically requeued in <code>ready</code> state with its runtime clock paused and reset upon resumption.
+* <strong><code>extra_low</code> (Unlimited runtime)</strong>: Designed for multi-day checkpointed workloads that opportunistically soak up idle GPU capacity. Preemptible by any <code>normal</code> or <code>high</code> job whenever no worker is free, with zero preemption cap.</p>
+<h3 id="stage-granularity-checkpointing-for-preemption-resilience">Stage Granularity &amp; Checkpointing for Preemption Resilience</h3>
+<p>When running <code>low</code> or <code>extra_low</code> workloads:
+* <strong>Graceful <code>SIGTERM</code> Window</strong>: On preemption, the worker agent issues <code>SIGTERM</code> (<code>docker stop -t 25</code> inside a 35-second runner grace window, <code>src/scheduler/worker_agent.py</code> and <code>src/runner/branch_executor.py</code>) before <code>SIGKILL</code>.
+* <strong>Persistent Checkpoints (<code>persist: true</code>)</strong>: Declare checkpoint directories with <code>persist: true</code> in <code>dvc.yaml</code> so the cluster automatically preserves partial checkpoints on the Headnode LAN during preemption and restores them when your stage resumes (even on a different worker).
+* <strong>Modular DVC Stages</strong>: Split monolithic pipelines into granular stages (data prep, training, evaluation) so completed stages remain cached and are never recomputed.</p>
 <hr />
 <p>Once you have completed this onboarding, you are ready to run your first job. Proceed to the <strong><a href="../client/">Command-Line Client Guide</a></strong>.</p>
 <blockquote>
