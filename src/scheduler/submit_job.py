@@ -867,6 +867,7 @@ def wait_for_job(headnode_url, job_id, branch=None, repo_dir=None):
     handoff_override = os.environ.get("CLUSTER_CI_GHA_HANDOFF_SECONDS")
     gha_timeout_minutes = detect_gha_timeout_minutes(repo_dir)
     wait_start_mono = time.monotonic()
+    log_offset = 0
 
     def signal_handler(sig, frame):
         token = os.environ.get("CLUSTER_TOKEN")
@@ -926,15 +927,30 @@ def wait_for_job(headnode_url, job_id, branch=None, repo_dir=None):
 
         # === NON-DRAFT BRANCHES (SIGTERM GHA) : Detach GHA without killing worker job ===
         else:
+            relay_sha = (
+                os.environ.get("CALLER_COMMIT_SHA")
+                or os.environ.get("GITHUB_SHA")
+                or ""
+            )
             try:
                 requests.post(f"{headnode_url}/update_job_status", json={
                     "job_id": job_id,
-                    "detach_gha": True
+                    "detach_gha": True,
+                    "handoff_log_relay": bool(relay_sha),
+                    "commit_sha": relay_sha,
+                    "log_offset": log_offset,
                 }, headers=headers, timeout=10, allow_redirects=False)
             except Exception:
                 pass
             try:
-                print(f"\n🔄 GHA workflow replaced (branch: {branch}). Job {job_id} continues running on worker.")
+                if relay_sha:
+                    print(
+                        f"\n[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER job_id={job_id} commit_sha={relay_sha}\n"
+                        f"🔄 GHA workflow replaced (branch: {branch}). Job {job_id} continues running on worker (live log relay handed off to Headnode).",
+                        flush=True,
+                    )
+                else:
+                    print(f"\n🔄 GHA workflow replaced (branch: {branch}). Job {job_id} continues running on worker.", flush=True)
             except (BrokenPipeError, Exception):
                 pass
             sys.exit(128 + sig)
@@ -942,7 +958,6 @@ def wait_for_job(headnode_url, job_id, branch=None, repo_dir=None):
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    log_offset = 0
     status_printed = False
     oom_detected = False
     host_guard_detected = False

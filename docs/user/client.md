@@ -64,23 +64,34 @@ cluster-run --resilient
     *   **With `--resilient`**: Closing your terminal, pressing `Ctrl+C`, or shutting down your PC **detaches safely without stopping the cluster job** (supported in both GitOps and `--local` modes). You can resume live logs from **any PC (no VPN required)** with `cluster-run attach` (or `cluster-run resume`), and inspect or stop jobs interactively via `cluster-run jobs` or `cluster-run cancel`.
 *   **Automatic Result Synchronization**: Automatically pulls back updated metrics (`metrics:`), evaluation plots (`plots:`), and lock files directly into your workspace every 10 seconds and upon completion.
 
-### Mode 2: Disconnected Background Execution via Git Tag
-Ideal for long-running training pipelines that take several hours or days:
+### Mode 2: Disconnected Background Execution via Git Tag / Commits
+Ideal for reproducible, committed pipelines and long-running trainings that take several hours or days:
 
 ```bash
-# Push tag to trigger execution on current branch
-git tag -f cluster-run && git push origin <branch> --tags
+# Push commit and trigger tag on current branch
+git push origin <branch>
+git tag -f cluster-run && git push -f origin cluster-run
 
 # Or skip invalidating unchanged stages for code-only modifications
-git tag -f cluster-run-skip-code && git push origin <branch> --tags
+git tag -f cluster-run-skip-code && git push -f origin cluster-run-skip-code
 ```
 
 *   **Fire-and-Forget**: Once the tag is pushed to GitHub, you can safely disconnect your computer, close the terminal, or shut down your machine. Computation continues uninterrupted on the cluster workers.
+*   **Real-Time Live Logs Without VPN**: Commit/tag runs expose the exact same multi-PC `ppng.io` live log relay as `cluster-run --resilient` (including automatic Headnode relay handoff if the GHA workflow times out or is replaced). Watch live logs anytime from **any PC without VPN**:
+    ```bash
+    # Interactive job manager (select [a N] to watch live logs, [s N] to sync, Ctrl+C to detach safely)
+    cluster-run jobs
+
+    # Or attach directly to the active commit/tag run (auto-detects run & real branch)
+    cluster-run attach
+    cluster-run view [run_id]
+    ```
 *   **Web Dashboard Monitoring**: Track execution progress, stage DAG status, worker GPU/RAM utilization, and real-time logs via the **[Web Dashboard](http://130.223.73.209:5000/)** (accessible via UNIL campus network or VPN).
-*   **Offline Result Retrieval**: When the run finishes, synchronize artifacts back to your local environment using:
+*   **Result Retrieval**: Live `cluster-run attach` automatically pulls updated metrics, plots, and `dvc.lock` from the real branch every 10 s and on completion. You can also synchronize manually anytime with:
     ```bash
     git pull --rebase origin <branch>
-    cluster-run sync
+    # Or via CLI (resolves the real commit branch automatically):
+    cluster-run sync [run_id]
     ```
 
 ---
@@ -102,7 +113,8 @@ Your local working tree and branch status remain **completely untouched** throug
 
 Cluster-CI streams logs from the executing container back to your terminal in real-time, including across multiple PCs without VPN.
 
-*   **Primary live channel (GitOps / no VPN)**: Multi-PC live streaming over `ppng.io` powered by `src/runner/log_stream_relay.py` (control channel `cluster-ci-ctl-<sha>` negotiating dedicated per-client session streams `cluster-ci-log-<sha>-<sid>` with exact byte-offset heartbeats `♥ <offset>`, plus automatic backward-compatible fallback on `cluster-ci-log-<sha>`). GitHub Actions only exposes logs *after* a job finishes, so `gh run view --log` is used exclusively for archived completed runs (`cluster-run view <completed_id>`), never for live streaming.
+*   **Primary live channel (GitOps / no VPN — both shadow & commit/tag runs)**: Multi-PC live streaming over `ppng.io` powered by `src/runner/log_stream_relay.py` (control channel `cluster-ci-ctl-<sha>` negotiating dedicated per-client session streams `cluster-ci-log-<sha>-<sid>` with exact byte-offset heartbeats `♥ <offset>`, plus automatic backward-compatible fallback on `cluster-ci-log-<sha>`). Works identically for `cluster-run`, `cluster-run --resilient`, and normal Git commit/tag runs (`git tag -f cluster-run`), and seamlessly hands off to a Headnode-hosted relay if GHA reaches its timeout or a non-draft workflow is replaced. GitHub Actions only exposes logs *after* a job finishes, so `gh run view --log` is used exclusively for archived completed runs (`cluster-run view <completed_id>`), never for live streaming.
+*   **Channel Security & Privacy Note**: On private GitHub repositories, the 160-bit commit SHA (`headSha`) is accessible only to authenticated repository collaborators and `ppng.io` acts purely as an ephemeral in-memory pipe (zero server-side log storage). On public repositories, GitHub Actions logs are already public upon completion. For confidential or sensitive datasets/logs, always use `cluster-run --local`, which strictly forbids GitHub and `ppng.io` traffic.
 *   **Direct Headnode channel (`--local` / UNIL LAN)**: Queries `GET /job_logs/{job_id}?offset=` directly on the Headnode (strictly zero external upload or `ppng.io` traffic in `--local` mode).
 *   **Progress bars**: `tqdm` progress bars update in-place without generating log spam.
 *   **Multi-machine multiplexing (`[node@machine]`)**: Delivered in `feat/v3` (`format_multi_machine_log_line` in `src/cluster/cluster_run.py` and `src/scheduler/submit_job.py`), logs emitted across concurrent nodes are dynamically tagged with `[<stage>@<worker>]`:
@@ -152,17 +164,17 @@ cluster-run --resilient
 *   If an active `[resilient]` run by your user is already running for this repository, interactive `cluster-run` prompts you to attach (`[a]`, default), launch a new run (`[n]`), or cancel it (`[c]`) instead of silently overwriting it.
 
 ### `cluster-run jobs` (Interactive Job Management Menu)
-Inspect active and recent jobs, attach to live logs, sync results, or cancel resilient jobs interactively — works both **without VPN** (GitOps) and **on UNIL LAN / `--local`** (`cluster-run --local jobs`).
+Inspect active and recent jobs, watch live logs, sync results, or cancel runs interactively — works both **without VPN** (GitOps: `[resilient]`, `[commit/tag]`, and `shadow` runs) and **on UNIL LAN / `--local`** (`cluster-run --local jobs`).
 ```bash
 cluster-run jobs
 cluster-run --local jobs
 ```
-*   Displays a numbered table of active (`🟢 in_progress` / `🟡 queued`) and recent runs, tagging `[resilient]` runs clearly.
-*   Interactive menu actions: `[a N]` attach/resume live logs (`Ctrl+C` returns to the menu without stopping the job), `[k N]` kill/cancel with confirmation (works off VPN via `gh run cancel` → cluster-side `submit_job.py` graceful stop), `[s N]` sync metrics/plots, `[r]` refresh, `[q]` quit.
+*   Displays a numbered table of active (`🟢 in_progress` / `🟡 queued`) and recent runs, tagging `[resilient]`, `[commit/tag]` (normal Git tag / `workflow_dispatch`), and `shadow` runs clearly.
+*   Interactive menu actions: `[a N]` watch live logs / attach (`Ctrl+C` returns to the menu without stopping the job), `[k N]` kill/cancel with confirmation (works off VPN for shadow/resilient runs; on non-draft commit/tag branches off VPN, cancelling GHA detaches monitoring while preserving the worker job), `[s N]` sync metrics/plots from the resolved branch (real branch for `[commit/tag]`, `cluster-draft/<user>` for shadow runs), `[r]` refresh, `[q]` quit.
 *   In non-interactive terminals (scripts/agents), prints the formatted table and exits immediately.
 
 ### `cluster-run attach` / `cluster-run resume`
-Re-attach to an active run from **the same PC or another PC (no VPN required)** to stream live logs and auto-sync results upon completion.
+Re-attach to an active run from **the same PC or another PC (no VPN required)** to stream live logs and auto-sync results upon completion — works for **both** `cluster-run --resilient` runs **and** normal Git commit/tag runs (`git tag -f cluster-run`).
 ```bash
 # Auto-detect the active run for this repository (no VPN required)
 cluster-run attach
@@ -173,7 +185,8 @@ cluster-run attach 46231141007
 cluster-run attach 82b9aa7b
 cluster-run --local attach
 ```
-*   **Multi-PC Live Logs Without VPN**: Uses the `ppng.io` control channel (`cluster-ci-ctl-<sha>`) to spin up a dedicated live stream with accumulated log history + real-time tail (multiple PCs can even watch the same run simultaneously).
+*   **Multi-PC Live Logs Without VPN**: Uses the `ppng.io` control channel (`cluster-ci-ctl-<sha>`) to spin up a dedicated live stream with accumulated log history + real-time tail (multiple PCs can even watch the same run simultaneously). If the GHA workflow already exited after handing off the live relay to the Headnode (`[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER`), `attach` / `view` automatically detects the active Headnode relay and resumes live streaming.
+*   **Automatic Real-Branch Sync**: Automatically resolves the real branch (e.g. `main`, `feature/...`) for `[commit/tag]` runs and `cluster-draft/<user>` for shadow runs when syncing metrics/plots.
 *   **Safe Detach**: Pressing `Ctrl+C` inside `attach`/`resume` simply detaches the local terminal; it **never** stops or interrupts the job executing on the cluster.
 
 ### `cluster-run --priority {high,normal,low,extra_low}`

@@ -1100,7 +1100,7 @@ def _request_ppng_session(commit_sha, offset=0, timeout=8.0, stop_event=None):
             return None
     return None
 
-def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_interrupt=False):
+def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_interrupt=False, gha_detached_initial=False):
     """Monitor a GHA-delegated run and stream live logs via the ppng.io tunnel (no VPN required).
 
     GitHub Actions only publishes logs after job completion, so live monitoring uses
@@ -1211,7 +1211,7 @@ def stream_logs(run_id, commit_sha, branch=None, resilient=False, detach_on_inte
         last_synced_sha = commit_sha
         last_gha_poll_time = 0.0
         last_nodes_summary = None
-        gha_detached = bool((read_run_state() or {}).get("gha_detached"))
+        gha_detached = bool(gha_detached_initial or (read_run_state() or {}).get("gha_detached"))
         GHA_DETACHED_MARKER = "[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER"
         JOB_TERMINAL_RE = re.compile(r"\[CLUSTER-CI\]\s+JOB_TERMINAL\s+status=(completed|failed)\s+exit_code=(-?\d+)")
 
@@ -2909,6 +2909,62 @@ def _is_resilient_run(run_info, local_state=None):
     return False
 
 
+def _classify_gha_run_mode(run_info, local_state=None):
+    """Classify a GitHub Actions run mode for CLI menus and attach banners."""
+    if _is_resilient_run(run_info, local_state):
+        return "[resilient]"
+    title = str((run_info or {}).get("displayTitle") or "")
+    if "Shadow commit for " in title:
+        return "shadow"
+    return "[commit/tag]"
+
+
+def _resolve_real_branch_for_commit(head_sha):
+    """Resolve the real Git branch containing head_sha (mirrors run_research_pipeline.sh)."""
+    if head_sha:
+        try:
+            res = subprocess.run(
+                ["git", "branch", "-r", "--contains", str(head_sha)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+            if res.returncode == 0:
+                for raw in res.stdout.splitlines():
+                    line = raw.strip()
+                    if not line or "->" in line:
+                        continue
+                    if line.startswith("origin/"):
+                        br = line[len("origin/"):].strip()
+                    else:
+                        br = line
+                    if br and br not in ("HEAD", "cluster-run", "cluster-run-skip-code") and not br.startswith("cluster-draft/"):
+                        return br
+        except Exception:
+            pass
+        try:
+            res = subprocess.run(
+                ["git", "branch", "--contains", str(head_sha)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+            if res.returncode == 0:
+                for raw in res.stdout.splitlines():
+                    br = raw.lstrip("*").strip()
+                    if br and not br.startswith("(") and not br.startswith("cluster-draft/"):
+                        return br
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+        cur = res.stdout.strip()
+        if res.returncode == 0 and cur and cur != "HEAD" and not cur.startswith("cluster-draft/"):
+            return cur
+    except Exception:
+        pass
+    return "main"
+
+
 def _resolve_branch_for_run(run_info, default_user):
     """Infer the Git branch to sync metrics/plots from for a given GHA run."""
     title = str((run_info or {}).get("displayTitle") or "")
@@ -2921,7 +2977,8 @@ def _resolve_branch_for_run(run_info, default_user):
     head_branch = str((run_info or {}).get("headBranch") or "").strip()
     if head_branch and head_branch not in ("cluster-run", "cluster-run-skip-code"):
         return head_branch
-    return f"cluster-draft/{default_user}"
+    # Normal commit/tag runs (git tag -f cluster-run) target a real Git branch, never cluster-draft/<user>.
+    return _resolve_real_branch_for_commit((run_info or {}).get("headSha"))
 
 
 def _find_active_gha_runs(username=None):
@@ -2989,6 +3046,7 @@ def _cancel_gha_run_clean(run_id, branch=None, headnode_url=None, cluster_token=
     """
     draft_branch = f"cluster-draft/{user}" if user else branch
     local_state = read_run_state()
+    headnode_stopped = False
 
     if headnode_url:
         job_id = None
@@ -3002,7 +3060,7 @@ def _cancel_gha_run_clean(run_id, branch=None, headnode_url=None, cluster_token=
             job_id = find_job_id_from_headnode(headnode_url, repo, username=user, cluster_token=cluster_token, timeout=2)
         if job_id:
             print(f"🔌 Stopping job {job_id[:12]}... on cluster headnode...")
-            _headnode_stop_job(job_id, headnode_url, cluster_token, timeout=2, quiet_unreachable=True)
+            headnode_stopped = _headnode_stop_job(job_id, headnode_url, cluster_token, timeout=2, quiet_unreachable=True)
 
     print(f"🛑 Cancelling GitHub Actions run {run_id} (cluster runner will stop containers cleanly)...")
     res = subprocess.run(["gh", "run", "cancel", str(run_id)], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -3011,6 +3069,8 @@ def _cancel_gha_run_clean(run_id, branch=None, headnode_url=None, cluster_token=
         print(f"⚠️  gh run cancel returned code {res.returncode}: {err}", file=sys.stderr)
     else:
         print(f"✅ Cancellation sent for run {run_id}.")
+        if not headnode_stopped and branch and not str(branch).startswith("cluster-draft/"):
+            print("ℹ️  Note: on commit/tag branches, cancelling the GHA run detaches monitoring while keeping the worker job alive (use VPN/Dashboard or 'cluster-run cancel --job-id <id>' to terminate the worker container).")
 
     if local_state and str(local_state.get("run_id")) == str(run_id):
         clear_run_state()
@@ -3025,25 +3085,33 @@ def _attach_gha_run(run_info, default_user, branch_override=None, return_on_deta
     status = run_info.get("status")
     branch = branch_override or _resolve_branch_for_run(run_info, default_user)
 
+    gha_detached_live = False
     if not _is_active_gha_status(status):
-        print(f"ℹ️  Run {run_id} is already {status} ({run_info.get('conclusion') or 'done'}). Showing archived logs...")
-        init_log_redirection()
-        try:
-            res = subprocess.run(["gh", "run", "view", run_id, "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    parts = line.split("\t")
-                    content = parts[2] if len(parts) >= 3 else line
-                    content = content.replace("\ufeff", "")
-                    content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
-                    content = content.replace("##[group]", "▶️  ").replace("##[endgroup]", "")
-                    print_line(content)
-            else:
-                print(f"❌ Failed to fetch completed logs (exit code {res.returncode})", file=sys.stderr)
-        finally:
-            close_log_redirection()
-            print_log_summary()
-        return 0
+        res = subprocess.run(["gh", "run", "view", run_id, "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        archived_stdout = res.stdout if res.returncode == 0 else ""
+        if head_sha and "[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER" in archived_stdout:
+            # GHA finished after handing off the live ppng.io relay to the Headnode: probe if still active.
+            if _request_ppng_session(head_sha, offset=0, timeout=2.5) is not None:
+                gha_detached_live = True
+                print(f"🔄 Run {run_id} detached from GHA and is still streaming live from Headnode relay.")
+        if not gha_detached_live:
+            print(f"ℹ️  Run {run_id} is already {status} ({run_info.get('conclusion') or 'done'}). Showing archived logs...")
+            init_log_redirection()
+            try:
+                if res.returncode == 0:
+                    for line in archived_stdout.splitlines():
+                        parts = line.split("\t")
+                        content = parts[2] if len(parts) >= 3 else line
+                        content = content.replace("\ufeff", "")
+                        content = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ", "", content)
+                        content = content.replace("##[group]", "▶️  ").replace("##[endgroup]", "")
+                        print_line(content)
+                else:
+                    print(f"❌ Failed to fetch completed logs (exit code {res.returncode})", file=sys.stderr)
+            finally:
+                close_log_redirection()
+                print_log_summary()
+            return 0
 
     prev_detach = DETACH_ON_INTERRUPT
     prev_return = _RETURN_TO_MENU_ON_INTERRUPT
@@ -3056,9 +3124,17 @@ def _attach_gha_run(run_info, default_user, branch_override=None, return_on_deta
     BRANCH = branch
     COMMIT_SHA = head_sha
 
-    print(f"📺 Attaching to live run {run_id} ({branch}) via ppng.io tunnel... (Ctrl+C to detach without cancelling)")
+    mode_label = _classify_gha_run_mode(run_info, read_run_state())
+    print(f"📺 Attaching to live run {run_id} {mode_label} ({branch}) via ppng.io tunnel... (Ctrl+C to detach without cancelling)")
     try:
-        ret = stream_logs(run_id, head_sha, branch, resilient=True, detach_on_interrupt=True)
+        ret = stream_logs(
+            run_id,
+            head_sha,
+            branch,
+            resilient=True,
+            detach_on_interrupt=True,
+            gha_detached_initial=gha_detached_live,
+        )
         print("📥 Fetching updated results (metrics, plots, dvc.lock) from cluster...")
         fetch_cluster_results(branch, head_sha)
         local_state = read_run_state()
@@ -3319,21 +3395,21 @@ def run_jobs_menu(is_local=False):
             for idx, r in enumerate(runs, 1):
                 rid = str(r.get("databaseId") or "")
                 badge = _format_status_badge(r.get("status"), r.get("conclusion"))
-                mode_tag = "[resilient]" if _is_resilient_run(r, local_state) else "standard"
+                mode_tag = _classify_gha_run_mode(r, local_state)
                 created = str(r.get("createdAt") or "").replace("T", " ").replace("Z", "")
                 title = str(r.get("displayTitle") or "")
-                if len(title) > 42:
-                    title = title[:39] + "..."
-                print(f"  {idx:>2}. {badge:<16} {rid:<13} {mode_tag:<11} {created:<19}  {title}")
+                if len(title) > 40:
+                    title = title[:37] + "..."
+                print(f"  {idx:>2}. {badge:<16} {rid:<13} {mode_tag:<12} {created:<19}  {title}")
         print("=" * 98)
 
         if not sys.stdin.isatty():
-            print("💡 Attach: cluster-run attach [run_id]  |  Cancel: cluster-run cancel [run_id]  |  Sync: cluster-run sync")
+            print("💡 Watch live logs: cluster-run attach [run_id]  |  Cancel: cluster-run cancel [run_id]  |  Sync: cluster-run sync [run_id]")
             return
 
         active_indices = [i for i, r in enumerate(runs, 1) if _is_active_gha_status(r.get("status"))]
         default_idx = active_indices[0] if active_indices else 1
-        print(f"Actions: [a N] Attach logs  |  [k N] Kill / Cancel job  |  [s N] Sync results  |  [r] Refresh  |  [q] Quit  (default #{default_idx})")
+        print(f"Actions: [a N] Watch live logs (attach)  |  [k N] Kill / Cancel job  |  [s N] Sync results  |  [r] Refresh  |  [q] Quit  (default #{default_idx})")
         try:
             raw = input("Action (default: q): ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -3407,19 +3483,41 @@ def main():
         signal.signal(signal.SIGBREAK, _signal_handler)
     atexit.register(cleanup)
 
-    parser = argparse.ArgumentParser(description="Cluster-CI Command Line Interface")
+    cli_epilog = """Commands:
+  (no command)           Submit a shadow run (or use --local for LAN-only confidential runs).
+  jobs                   Interactive job manager: list active & recent runs ([resilient], [commit/tag],
+                         shadow), watch live logs off-VPN [a], sync results [s], or cancel jobs [k].
+  attach [id]            Attach to live logs from any PC without VPN (alias: resume). Works for BOTH
+                         'cluster-run --resilient' runs AND normal Git commit/tag runs ('git tag -f cluster-run').
+                         Ctrl+C detaches safely without stopping the job.
+  view [id]              Stream live logs if the run is active (or handed off to Headnode), else show archived logs.
+  cancel [id]            Cancel an active run (by GHA run_id, Headnode --job-id, or auto-detected active run).
+  sync [run_id]          Manually fetch metrics, plots, and dvc.lock from the run's remote branch (--branch override).
+  queue                  Show live cluster workers (GPU/RAM/active jobs) and pending queue (requires UNIL LAN/VPN).
+  list                   List recent GitHub Actions Cluster-CI workflow runs.
+
+Live logs without VPN:
+  Every GitOps run (shadow 'cluster-run', '--resilient', and normal Git tag 'git tag -f cluster-run')
+  exposes a multi-PC ppng.io live relay. Use 'cluster-run jobs' or 'cluster-run attach' from any PC
+  to watch live logs and sync results. Sensitive data runs ('--local') stay strictly on the UNIL Headnode.
+"""
+    parser = argparse.ArgumentParser(
+        description="Cluster-CI Command Line Interface — submit, monitor live logs, and manage cluster jobs.",
+        epilog=cli_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "command",
         nargs="?",
         default=None,
         choices=["list", "view", "cancel", "sync", "attach", "resume", "queue", "jobs"],
-        help="Action to perform (default: submit a new shadow run or local run)",
+        help="Action to perform (default: submit a new shadow run or local run; see Commands below)",
     )
     parser.add_argument(
         "run_id",
         nargs="?",
         default=None,
-        help="Target GHA run ID for 'view'/'cancel'/'attach', or Headnode job ID (full or prefix) for 'cancel'/'attach'",
+        help="Target GHA run ID for 'attach'/'view'/'cancel'/'sync', or Headnode job ID (full or prefix) for 'cancel'/'attach'",
     )
     parser.add_argument(
         "--job-id",
@@ -3522,13 +3620,13 @@ def main():
             except Exception:
                 pass
 
-        if selected_run and _is_active_gha_status(selected_run.get("status")):
+        if selected_run:
             ret = _attach_gha_run(selected_run, default_user=user, branch_override=args.branch)
             if ret != 0:
                 sys.exit(ret)
             return
 
-        # Completed run: show full archived logs from GitHub Actions
+        # Fallback when run metadata could not be fetched via gh run view --json
         init_log_redirection()
         try:
             res = subprocess.run(["gh", "run", "view", str(run_id), "--log"], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -3549,9 +3647,46 @@ def main():
     elif args.command == "sync":
         check_gh_auth()
         user = get_current_user()
-        branch = args.branch or f"cluster-draft/{user}"
+        branch = args.branch
+        commit_sha = None
+
+        if args.run_id and str(args.run_id).isdigit():
+            res = subprocess.run(
+                ["gh", "run", "view", str(args.run_id), "--json", "databaseId,headSha,headBranch,displayTitle"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                run_info = json.loads(res.stdout)
+                commit_sha = run_info.get("headSha")
+                if not branch:
+                    branch = _resolve_branch_for_run(run_info, user)
+
+        if not commit_sha:
+            local_state = read_run_state()
+            if local_state and local_state.get("commit_sha") and (not branch or local_state.get("branch") == branch):
+                commit_sha = local_state.get("commit_sha")
+                if not branch:
+                    branch = local_state.get("branch")
+
+        if not commit_sha:
+            recent_runs = _list_gha_runs(limit=10)
+            for r in recent_runs:
+                r_branch = _resolve_branch_for_run(r, user)
+                if not branch or r_branch == branch:
+                    commit_sha = r.get("headSha")
+                    if not branch:
+                        branch = r_branch
+                    break
+
+        if not branch:
+            branch = f"cluster-draft/{user}"
+        if not commit_sha:
+            res_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+            if res_head.returncode == 0:
+                commit_sha = res_head.stdout.strip()
+
         print(f"📥 Manual sync from origin/{branch}...")
-        success, _ = fetch_cluster_results(branch)
+        success, _ = fetch_cluster_results(branch, commit_sha=commit_sha)
         if not success:
             sys.exit(1)
 
@@ -3638,7 +3773,7 @@ def main():
             repo=repo,
             user=user,
         )
-        print(f"ℹ️  Branch origin/{draft_branch} preserved (results accessible via dashboard).")
+        print(f"ℹ️  Branch origin/{target_branch} preserved (results accessible via dashboard).")
 
     elif args.command in ("attach", "resume"):
         # Case 1: Explicit Headnode job_id (UUID/prefix) or --local mode
@@ -3701,8 +3836,8 @@ def main():
                 print("\n📋 Multiple active Cluster-CI runs found:")
                 for idx, r in enumerate(active_runs, 1):
                     badge = _format_status_badge(r.get("status"))
-                    tag = "[resilient]" if _is_resilient_run(r, read_run_state()) else "standard"
-                    print(f"  {idx}. {badge:<15} {r.get('databaseId')} {tag:<11} {r.get('displayTitle', '')}")
+                    tag = _classify_gha_run_mode(r, read_run_state())
+                    print(f"  {idx}. {badge:<15} {r.get('databaseId')} {tag:<12} {r.get('displayTitle', '')}")
                 try:
                     raw_pick = input("Select run to attach [1] (default: 1): ").strip() or "1"
                     pick_idx = int(raw_pick)

@@ -423,8 +423,8 @@ REQUIRED_VRAM=24GB
 Pour tester/itérer sans attendre GitHub, utilise `cluster-run` dans ton terminal :
 - `cluster-run` : pousse un shadow commit, déclenche l'exécution et **stream les logs en temps réel** (`Ctrl+C` annule le run et libère les ressources).
 - `cluster-run --resilient` : même flux temps réel, mais **le job continue sur le cluster** même si le terminal est fermé ou le PC éteint (reprise multi-PC hors VPN).
-- `cluster-run attach` (ou `resume`) : reprend le streaming en direct d'un run actif depuis n'importe quel PC hors VPN (`Ctrl+C` détache sans annuler).
-- `cluster-run jobs` : menu interactif CLI pour lister, attacher, synchroniser ou annuler manuellement les jobs (fonctionne hors VPN et en `--local`).
+- `cluster-run attach` (ou `resume`) : reprend le streaming en direct d'un run actif (`--resilient`, shadow ou commit/tag `git tag -f cluster-run`) depuis n'importe quel PC hors VPN (`Ctrl+C` détache sans annuler) et synchronise automatiquement la branche réelle.
+- `cluster-run jobs` : menu interactif CLI pour lister (`[resilient]`, `[commit/tag]`, `shadow`), consulter les logs en direct (`a`), synchroniser (`s`) ou annuler (`k`) les jobs (fonctionne hors VPN et en `--local`).
 - `cluster-run list` : statut des runs récents.
 - `cluster-run view [id]` : reprend le streaming d'un run actif ou affiche les logs archivés d'un run terminé.
 - `cluster-run cancel [id]` : annule un run en cours (y compris un job `--resilient`, hors VPN).
