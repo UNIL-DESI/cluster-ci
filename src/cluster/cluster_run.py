@@ -1600,7 +1600,7 @@ def check_gitattributes_safety():
         print(f"⚠️  Could not verify .gitattributes safety: {e}")
 
 def clean_old_results():
-    """Purge old results and logs before execution to prevent stale data."""
+    """Purge untracked stale result/log files before execution without deleting Git-tracked or DVC-locked files."""
     import glob
     patterns = [
         "results/**/*.log",
@@ -1618,19 +1618,41 @@ def clean_old_results():
         "metrics/**/*.json",
         "logs/**/*.log"
     ]
-    
+
+    # Never delete Git-tracked files (e.g., DVC {cache: false} metrics/plots committed in Git)
+    # or DVC-locked outputs: deleting them dirties the workspace and commits deletions to
+    # cluster-draft/<user>, invalidating cached DVC stages and breaking downstream deps.
+    res = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+    protected_files = {
+        p.replace("\\", "/").lstrip("./")
+        for p in res.stdout.decode("utf-8", errors="replace").split("\0")
+        if p
+    }
+    protected_dirs = set()
+    if os.path.isfile("dvc.lock"):
+        with open("dvc.lock", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\s*-\s*path:\s*(.+?)\s*$", line)
+                if m:
+                    raw = m.group(1).strip().strip("'\"").replace("\\", "/").lstrip("./")
+                    if raw.endswith("/"):
+                        protected_dirs.add(raw)
+                    elif raw:
+                        protected_files.add(raw)
+
     removed = 0
     for pattern in patterns:
         for path in glob.glob(pattern, recursive=True):
-            if os.path.isfile(path):
-                try:
-                    os.remove(path)
-                    removed += 1
-                except Exception:
-                    pass
-                    
+            if not os.path.isfile(path):
+                continue
+            rel = os.path.relpath(path, ".").replace("\\", "/").lstrip("./")
+            if rel in protected_files or any(rel.startswith(d) for d in protected_dirs):
+                continue
+            os.remove(path)
+            removed += 1
+
     if removed > 0:
-        print(f"🧹 Purged {removed} old result file(s) to ensure a fresh start.")
+        print(f"🧹 Purged {removed} untracked old result file(s) to ensure a fresh start.")
 
 def fetch_cluster_results(branch, commit_sha=None, silent_if_no_changes=False):
     """Fetch and checkout files modified by the cluster from the draft branch.
