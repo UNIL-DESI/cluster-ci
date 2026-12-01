@@ -573,10 +573,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#mode-2-disconnected-background-execution-via-git-tag" class="md-nav__link">
+  <a href="#mode-2-disconnected-background-execution-via-git-tag-commits" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Mode 2: Disconnected Background Execution via Git Tag
+        Mode 2: Disconnected Background Execution via Git Tag / Commits
       
     </span>
   </a>
@@ -1547,10 +1547,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#mode-2-disconnected-background-execution-via-git-tag" class="md-nav__link">
+  <a href="#mode-2-disconnected-background-execution-via-git-tag-commits" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Mode 2: Disconnected Background Execution via Git Tag
+        Mode 2: Disconnected Background Execution via Git Tag / Commits
       
     </span>
   </a>
@@ -1861,20 +1861,30 @@
 </li>
 <li><strong>Automatic Result Synchronization</strong>: Automatically pulls back updated metrics (<code>metrics:</code>), evaluation plots (<code>plots:</code>), and lock files directly into your workspace every 10 seconds and upon completion.</li>
 </ul>
-<h3 id="mode-2-disconnected-background-execution-via-git-tag">Mode 2: Disconnected Background Execution via Git Tag</h3>
-<p>Ideal for long-running training pipelines that take several hours or days:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Push tag to trigger execution on current branch</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>git<span class="w"> </span>tag<span class="w"> </span>-f<span class="w"> </span>cluster-run<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>&lt;branch&gt;<span class="w"> </span>--tags
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="c1"># Or skip invalidating unchanged stages for code-only modifications</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>git<span class="w"> </span>tag<span class="w"> </span>-f<span class="w"> </span>cluster-run-skip-code<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>&lt;branch&gt;<span class="w"> </span>--tags
+<h3 id="mode-2-disconnected-background-execution-via-git-tag-commits">Mode 2: Disconnected Background Execution via Git Tag / Commits</h3>
+<p>Ideal for reproducible, committed pipelines and long-running trainings that take several hours or days:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Push commit and trigger tag on current branch</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>&lt;branch&gt;
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>git<span class="w"> </span>tag<span class="w"> </span>-f<span class="w"> </span>cluster-run<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>push<span class="w"> </span>-f<span class="w"> </span>origin<span class="w"> </span>cluster-run
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="c1"># Or skip invalidating unchanged stages for code-only modifications</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>git<span class="w"> </span>tag<span class="w"> </span>-f<span class="w"> </span>cluster-run-skip-code<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>push<span class="w"> </span>-f<span class="w"> </span>origin<span class="w"> </span>cluster-run-skip-code
 </span></code></pre></div>
 <ul>
 <li><strong>Fire-and-Forget</strong>: Once the tag is pushed to GitHub, you can safely disconnect your computer, close the terminal, or shut down your machine. Computation continues uninterrupted on the cluster workers.</li>
+<li><strong>Real-Time Live Logs Without VPN</strong>: Commit/tag runs expose the exact same multi-PC <code>ppng.io</code> live log relay as <code>cluster-run --resilient</code> (including automatic Headnode relay handoff if the GHA workflow times out or is replaced). Watch live logs anytime from <strong>any PC without VPN</strong>:
+    <div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># Interactive job manager (select [a N] to watch live logs, [s N] to sync, Ctrl+C to detach safely)</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>cluster-run<span class="w"> </span><span class="nb">jobs</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="c1"># Or attach directly to the active commit/tag run (auto-detects run &amp; real branch)</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>cluster-run<span class="w"> </span>attach
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>cluster-run<span class="w"> </span>view<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
+</span></code></pre></div></li>
 <li><strong>Web Dashboard Monitoring</strong>: Track execution progress, stage DAG status, worker GPU/RAM utilization, and real-time logs via the <strong><a href="http://130.223.73.209:5000/">Web Dashboard</a></strong> (accessible via UNIL campus network or VPN).</li>
-<li><strong>Offline Result Retrieval</strong>: When the run finishes, synchronize artifacts back to your local environment using:
-    <div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>git<span class="w"> </span>pull<span class="w"> </span>--rebase<span class="w"> </span>origin<span class="w"> </span>&lt;branch&gt;
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>cluster-run<span class="w"> </span>sync
+<li><strong>Result Retrieval</strong>: Live <code>cluster-run attach</code> automatically pulls updated metrics, plots, and <code>dvc.lock</code> from the real branch every 10 s and on completion. You can also synchronize manually anytime with:
+    <div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>git<span class="w"> </span>pull<span class="w"> </span>--rebase<span class="w"> </span>origin<span class="w"> </span>&lt;branch&gt;
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="c1"># Or via CLI (resolves the real commit branch automatically):</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>cluster-run<span class="w"> </span>sync<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
 </span></code></pre></div></li>
 </ul>
 <hr />
@@ -1891,22 +1901,23 @@
 <h2 id="4-real-time-log-streaming-multi-machine-multiplexing">4. Real-Time Log Streaming &amp; Multi-Machine Multiplexing</h2>
 <p>Cluster-CI streams logs from the executing container back to your terminal in real-time, including across multiple PCs without VPN.</p>
 <ul>
-<li><strong>Primary live channel (GitOps / no VPN)</strong>: Multi-PC live streaming over <code>ppng.io</code> powered by <code>src/runner/log_stream_relay.py</code> (control channel <code>cluster-ci-ctl-&lt;sha&gt;</code> negotiating dedicated per-client session streams <code>cluster-ci-log-&lt;sha&gt;-&lt;sid&gt;</code> with exact byte-offset heartbeats <code>♥ &lt;offset&gt;</code>, plus automatic backward-compatible fallback on <code>cluster-ci-log-&lt;sha&gt;</code>). GitHub Actions only exposes logs <em>after</em> a job finishes, so <code>gh run view --log</code> is used exclusively for archived completed runs (<code>cluster-run view &lt;completed_id&gt;</code>), never for live streaming.</li>
+<li><strong>Primary live channel (GitOps / no VPN — both shadow &amp; commit/tag runs)</strong>: Multi-PC live streaming over <code>ppng.io</code> powered by <code>src/runner/log_stream_relay.py</code> (control channel <code>cluster-ci-ctl-&lt;sha&gt;</code> negotiating dedicated per-client session streams <code>cluster-ci-log-&lt;sha&gt;-&lt;sid&gt;</code> with exact byte-offset heartbeats <code>♥ &lt;offset&gt;</code>, plus automatic backward-compatible fallback on <code>cluster-ci-log-&lt;sha&gt;</code>). Works identically for <code>cluster-run</code>, <code>cluster-run --resilient</code>, and normal Git commit/tag runs (<code>git tag -f cluster-run</code>), and seamlessly hands off to a Headnode-hosted relay if GHA reaches its timeout or a non-draft workflow is replaced. GitHub Actions only exposes logs <em>after</em> a job finishes, so <code>gh run view --log</code> is used exclusively for archived completed runs (<code>cluster-run view &lt;completed_id&gt;</code>), never for live streaming.</li>
+<li><strong>Channel Security &amp; Privacy Note</strong>: On private GitHub repositories, the 160-bit commit SHA (<code>headSha</code>) is accessible only to authenticated repository collaborators and <code>ppng.io</code> acts purely as an ephemeral in-memory pipe (zero server-side log storage). On public repositories, GitHub Actions logs are already public upon completion. For confidential or sensitive datasets/logs, always use <code>cluster-run --local</code>, which strictly forbids GitHub and <code>ppng.io</code> traffic.</li>
 <li><strong>Direct Headnode channel (<code>--local</code> / UNIL LAN)</strong>: Queries <code>GET /job_logs/{job_id}?offset=</code> directly on the Headnode (strictly zero external upload or <code>ppng.io</code> traffic in <code>--local</code> mode).</li>
 <li><strong>Progress bars</strong>: <code>tqdm</code> progress bars update in-place without generating log spam.</li>
 <li><strong>Multi-machine multiplexing (<code>[node@machine]</code>)</strong>: Delivered in <code>feat/v3</code> (<code>format_multi_machine_log_line</code> in <code>src/cluster/cluster_run.py</code> and <code>src/scheduler/submit_job.py</code>), logs emitted across concurrent nodes are dynamically tagged with <code>[&lt;stage&gt;@&lt;worker&gt;]</code>:
-    <div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>[prepare_data@HEC45801] Loading raw features...
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>[train_variant@HEC45803] Epoch 1/10 - loss: 0.421
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>[evaluate@HEC45801] Test accuracy: 0.942
+    <div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>[prepare_data@HEC45801] Loading raw features...
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>[train_variant@HEC45803] Epoch 1/10 - loss: 0.421
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>[evaluate@HEC45801] Test accuracy: 0.942
 </span></code></pre></div></li>
 <li><strong>Resilient endpoint fallback</strong>: Local/Headnode log polling requests query <code>GET /job_logs/{job_id}</code> in priority. If the route returns HTTP 404, the client automatically displays a warning and falls back to <code>GET /api/jobs/{job_id}/logs</code>:
-    <div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>⚠️ Avertissement : Route /job_logs/&lt;job_id&gt; introuvable (HTTP 404), bascule de repli vers /api/jobs/&lt;job_id&gt;/logs.
+    <div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>⚠️ Avertissement : Route /job_logs/&lt;job_id&gt; introuvable (HTTP 404), bascule de repli vers /api/jobs/&lt;job_id&gt;/logs.
 </span></code></pre></div></li>
 </ul>
 <hr />
 <h2 id="5-command-reference-cli-syntax">5. Command Reference &amp; CLI Syntax</h2>
 <p>The <code>cluster-run</code> CLI accepts the following arguments according to its command-line specification:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>cluster-run [command] [run_id] [--resilient] [--local] [--job-id ID] [--branch BRANCH] [--priority {high,normal,low,extra_low}] [--skip-code-invalidation]
+<div class="language-text highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>cluster-run [command] [run_id] [--resilient] [--local] [--job-id ID] [--branch BRANCH] [--priority {high,normal,low,extra_low}] [--skip-code-invalidation]
 </span></code></pre></div>
 <table>
 <thead>
@@ -1961,41 +1972,42 @@
 </table>
 <h3 id="cluster-run-cluster-run-resilient"><code>cluster-run</code> &amp; <code>cluster-run --resilient</code></h3>
 <p>Triggers a shadow run of your workspace via GitHub Actions.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># Default: Ctrl+C / terminal close stops the run and frees cluster resources</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>cluster-run
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
-</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="c1"># Resilient: job survives Ctrl+C, terminal close, and PC shutdown</span>
-</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>cluster-run<span class="w"> </span>--resilient
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1"># Default: Ctrl+C / terminal close stops the run and frees cluster resources</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>cluster-run
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="c1"># Resilient: job survives Ctrl+C, terminal close, and PC shutdown</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>cluster-run<span class="w"> </span>--resilient
 </span></code></pre></div>
 *   Performs pre-flight checks, packages the shadow commit (<code>[resilient]</code> tag when <code>--resilient</code> is enabled), and pushes to the cluster draft branch.
 *   Streams logs in real-time over the multi-PC <code>ppng.io</code> tunnel (no VPN required).
 *   Automatically pulls back updated metrics and plots on completion.
 *   If an active <code>[resilient]</code> run by your user is already running for this repository, interactive <code>cluster-run</code> prompts you to attach (<code>[a]</code>, default), launch a new run (<code>[n]</code>), or cancel it (<code>[c]</code>) instead of silently overwriting it.</p>
 <h3 id="cluster-run-jobs-interactive-job-management-menu"><code>cluster-run jobs</code> (Interactive Job Management Menu)</h3>
-<p>Inspect active and recent jobs, attach to live logs, sync results, or cancel resilient jobs interactively — works both <strong>without VPN</strong> (GitOps) and <strong>on UNIL LAN / <code>--local</code></strong> (<code>cluster-run --local jobs</code>).
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>cluster-run<span class="w"> </span><span class="nb">jobs</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>cluster-run<span class="w"> </span>--local<span class="w"> </span><span class="nb">jobs</span>
+<p>Inspect active and recent jobs, watch live logs, sync results, or cancel runs interactively — works both <strong>without VPN</strong> (GitOps: <code>[resilient]</code>, <code>[commit/tag]</code>, and <code>shadow</code> runs) and <strong>on UNIL LAN / <code>--local</code></strong> (<code>cluster-run --local jobs</code>).
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>cluster-run<span class="w"> </span><span class="nb">jobs</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>cluster-run<span class="w"> </span>--local<span class="w"> </span><span class="nb">jobs</span>
 </span></code></pre></div>
-*   Displays a numbered table of active (<code>🟢 in_progress</code> / <code>🟡 queued</code>) and recent runs, tagging <code>[resilient]</code> runs clearly.
-*   Interactive menu actions: <code>[a N]</code> attach/resume live logs (<code>Ctrl+C</code> returns to the menu without stopping the job), <code>[k N]</code> kill/cancel with confirmation (works off VPN via <code>gh run cancel</code> → cluster-side <code>submit_job.py</code> graceful stop), <code>[s N]</code> sync metrics/plots, <code>[r]</code> refresh, <code>[q]</code> quit.
+*   Displays a numbered table of active (<code>🟢 in_progress</code> / <code>🟡 queued</code>) and recent runs, tagging <code>[resilient]</code>, <code>[commit/tag]</code> (normal Git tag / <code>workflow_dispatch</code>), and <code>shadow</code> runs clearly.
+*   Interactive menu actions: <code>[a N]</code> watch live logs / attach (<code>Ctrl+C</code> returns to the menu without stopping the job), <code>[k N]</code> kill/cancel with confirmation (works off VPN for shadow/resilient runs; on non-draft commit/tag branches off VPN, cancelling GHA detaches monitoring while preserving the worker job), <code>[s N]</code> sync metrics/plots from the resolved branch (real branch for <code>[commit/tag]</code>, <code>cluster-draft/&lt;user&gt;</code> for shadow runs), <code>[r]</code> refresh, <code>[q]</code> quit.
 *   In non-interactive terminals (scripts/agents), prints the formatted table and exits immediately.</p>
 <h3 id="cluster-run-attach-cluster-run-resume"><code>cluster-run attach</code> / <code>cluster-run resume</code></h3>
-<p>Re-attach to an active run from <strong>the same PC or another PC (no VPN required)</strong> to stream live logs and auto-sync results upon completion.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="c1"># Auto-detect the active run for this repository (no VPN required)</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>cluster-run<span class="w"> </span>attach
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>cluster-run<span class="w"> </span>resume
-</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>
-</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a><span class="c1"># Attach to a specific GHA run ID (no VPN) or Headnode job ID (VPN / --local)</span>
-</span><span id="__span-10-6"><a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a>cluster-run<span class="w"> </span>attach<span class="w"> </span><span class="m">46231141007</span>
-</span><span id="__span-10-7"><a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a>cluster-run<span class="w"> </span>attach<span class="w"> </span>82b9aa7b
-</span><span id="__span-10-8"><a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a>cluster-run<span class="w"> </span>--local<span class="w"> </span>attach
+<p>Re-attach to an active run from <strong>the same PC or another PC (no VPN required)</strong> to stream live logs and auto-sync results upon completion — works for <strong>both</strong> <code>cluster-run --resilient</code> runs <strong>and</strong> normal Git commit/tag runs (<code>git tag -f cluster-run</code>).
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="c1"># Auto-detect the active run for this repository (no VPN required)</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>cluster-run<span class="w"> </span>attach
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>cluster-run<span class="w"> </span>resume
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="c1"># Attach to a specific GHA run ID (no VPN) or Headnode job ID (VPN / --local)</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>cluster-run<span class="w"> </span>attach<span class="w"> </span><span class="m">46231141007</span>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a>cluster-run<span class="w"> </span>attach<span class="w"> </span>82b9aa7b
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a>cluster-run<span class="w"> </span>--local<span class="w"> </span>attach
 </span></code></pre></div>
-*   <strong>Multi-PC Live Logs Without VPN</strong>: Uses the <code>ppng.io</code> control channel (<code>cluster-ci-ctl-&lt;sha&gt;</code>) to spin up a dedicated live stream with accumulated log history + real-time tail (multiple PCs can even watch the same run simultaneously).
+*   <strong>Multi-PC Live Logs Without VPN</strong>: Uses the <code>ppng.io</code> control channel (<code>cluster-ci-ctl-&lt;sha&gt;</code>) to spin up a dedicated live stream with accumulated log history + real-time tail (multiple PCs can even watch the same run simultaneously). If the GHA workflow already exited after handing off the live relay to the Headnode (<code>[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER</code>), <code>attach</code> / <code>view</code> automatically detects the active Headnode relay and resumes live streaming.
+*   <strong>Automatic Real-Branch Sync</strong>: Automatically resolves the real branch (e.g. <code>main</code>, <code>feature/...</code>) for <code>[commit/tag]</code> runs and <code>cluster-draft/&lt;user&gt;</code> for shadow runs when syncing metrics/plots.
 *   <strong>Safe Detach</strong>: Pressing <code>Ctrl+C</code> inside <code>attach</code>/<code>resume</code> simply detaches the local terminal; it <strong>never</strong> stops or interrupts the job executing on the cluster.</p>
 <h3 id="cluster-run-priority-highnormallowextra_low"><code>cluster-run --priority {high,normal,low,extra_low}</code></h3>
 <p>Defines the queue priority level for the entire run.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>cluster-run<span class="w"> </span>--priority<span class="w"> </span>high
-</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>cluster-run<span class="w"> </span>--priority<span class="w"> </span>extra_low
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>cluster-run<span class="w"> </span>--priority<span class="w"> </span>high
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>cluster-run<span class="w"> </span>--priority<span class="w"> </span>extra_low
 </span></code></pre></div>
 *   <strong><code>high</code></strong>: Highest queue rank; can preempt running <code>extra_low</code> (first) and <code>low</code> jobs if no worker is free.
 *   <strong><code>normal</code></strong> <em>(default)</em>: Standard queue rank; can preempt running <code>extra_low</code> jobs only.
@@ -2003,13 +2015,13 @@
 *   <strong><code>extra_low</code></strong>: Lowest queue rank (always runs after <code>high</code>, <code>normal</code>, and <code>low</code>); always preemptible by any <code>normal</code> or <code>high</code> job — ideal for very long, resilient workloads with periodic checkpoints.</p>
 <h3 id="cluster-run-skip-code-invalidation-or-skip-code"><code>cluster-run --skip-code-invalidation</code> (or <code>--skip-code</code>)</h3>
 <p>Allows code modifications (comments, docstrings, non-algorithmic edits) without triggering full DAG recomputation when data dependencies are identical.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>cluster-run<span class="w"> </span>--skip-code-invalidation
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>cluster-run<span class="w"> </span>--skip-code-invalidation
 </span></code></pre></div>
 *   Pushes the <code>cluster-run-skip-code</code> Git tag and sets <code>SKIP_CODE_INVALIDATION=1</code>.
 *   Forces DVC to accept existing cached outputs without invalidating dependent stages.</p>
 <h3 id="cluster-run-local-direct-headnode-execution-for-sensitive-data"><code>cluster-run --local</code> (Direct Headnode Execution for Sensitive Data)</h3>
 <p>Triggers a direct local run on the Headnode without pushing to GitHub or creating shadow commits.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>cluster-run<span class="w"> </span>--local
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>cluster-run<span class="w"> </span>--local
 </span></code></pre></div>
 *   Ingests current directory directly from the Headnode local filesystem (<code>130.223.73.209</code>).
 *   Performs fail-fast validation (<code>HTTP 400</code>) before job placement.
@@ -2018,30 +2030,30 @@
 *   For setup and access requirements, see the <strong><a href="../sensitive_data/">Sensitive Data &amp; Local Execution Guide</a></strong>.</p>
 <h3 id="cluster-run-queue"><code>cluster-run queue</code></h3>
 <p>Inspect live cluster workers, active allocations, and the ordered pending queue directly from the Headnode (works from any directory and in <code>--local</code> mode).
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>cluster-run<span class="w"> </span>queue
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>cluster-run<span class="w"> </span>queue
 </span></code></pre></div>
 *   Displays each worker's GPU/RAM status and currently running job/holder, followed by all pending jobs with their short <code>job_id</code> prefix and priority.</p>
 <h3 id="cluster-run-list"><code>cluster-run list</code></h3>
 <p>List recent runs.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>cluster-run<span class="w"> </span>list
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>cluster-run<span class="w"> </span>list
 </span></code></pre></div>
 *   Displays the run ID, status (Completed, In-Progress, Queued), priority, and completion time.</p>
 <h3 id="cluster-run-view"><code>cluster-run view</code></h3>
 <p>View logs for a run.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>cluster-run<span class="w"> </span>view<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>cluster-run<span class="w"> </span>view<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
 </span></code></pre></div>
 *   If <code>run_id</code> is omitted, it targets your last triggered run.</p>
 <h3 id="cluster-run-cancel"><code>cluster-run cancel</code></h3>
 <p>Terminate a running or pending job on the cluster across any branch (<code>cluster-draft/*</code>, <code>main</code>, <code>--local</code>).
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
-</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span>--job-id<span class="w"> </span>82b9aa7b<span class="w">   </span><span class="c1"># or simply: cluster-run cancel 82b9aa7b</span>
-</span><span id="__span-17-3"><a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span>--branch<span class="w"> </span>main
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span><span class="o">[</span>run_id<span class="o">]</span>
+</span><span id="__span-18-2"><a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span>--job-id<span class="w"> </span>82b9aa7b<span class="w">   </span><span class="c1"># or simply: cluster-run cancel 82b9aa7b</span>
+</span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a>cluster-run<span class="w"> </span>cancel<span class="w"> </span>--branch<span class="w"> </span>main
 </span></code></pre></div>
 *   Accepts a GitHub Actions <code>run_id</code> <strong>or</strong> a Headnode <code>job_id</code> (full UUID or short hex prefix from <code>cluster-run queue</code>).
 *   Automatically resolves <code>HEADNODE_URL</code> and <code>CLUSTER_TOKEN</code> from environment variables, the current <code>.env</code>, <code>~/.cluster-ci/.env</code>, or the installed <code>cluster-ci</code> <code>.env</code>, sends <code>POST /api/jobs/{id}/stop</code>, and cancels any matching GHA run.</p>
 <h3 id="cluster-run-sync"><code>cluster-run sync</code></h3>
 <p>Manually synchronize remote results.
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>cluster-run<span class="w"> </span>sync
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>cluster-run<span class="w"> </span>sync
 </span></code></pre></div>
 *   Fetches the latest metrics, plots, and <code>dvc.lock</code> from the remote branch and applies them to your local directory.
 *   Useful if log streaming was interrupted or if you want to pull results from an older run.</p>
@@ -2056,11 +2068,11 @@
 <p>If your terminal crashes or you force-kill a <strong>standard</strong> (non-resilient) <code>cluster-run</code>, the next time you run <code>cluster-run</code>, the CLI detects the dead PID in <code>.cluster-ci-run.json</code> and automatically sends a termination request, freeing cluster resources. Runs launched with <strong><code>--resilient</code></strong> are explicitly exempt from orphan cancellation: if a resilient run finishes while your PC is offline, the next <code>cluster-run</code> automatically syncs its completed results and cleans up the state file.</p>
 <h3 id="line-ending-protection">Line-Ending Protection</h3>
 <p>When sharing code between Windows and Linux, line-ending differences can corrupt binary files (models, images). The <code>cluster-run</code> CLI automatically configures <code>.gitattributes</code> to prevent this:
-<div class="language-text highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>*.pt binary
-</span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>*.pkl binary
-</span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a>*.png binary
-</span><span id="__span-19-4"><a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a>*.csv text eol=lf
-</span><span id="__span-19-5"><a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a>*.yaml text eol=lf
+<div class="language-text highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>*.pt binary
+</span><span id="__span-20-2"><a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a>*.pkl binary
+</span><span id="__span-20-3"><a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a>*.png binary
+</span><span id="__span-20-4"><a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a>*.csv text eol=lf
+</span><span id="__span-20-5"><a id="__codelineno-20-5" name="__codelineno-20-5" href="#__codelineno-20-5"></a>*.yaml text eol=lf
 </span></code></pre></div></p>
 <h3 id="pre-commit-validation">Pre-commit Validation</h3>
 <p>The installation injects a Git pre-commit hook that validates your <code>pyproject.toml</code> before each commit:</p>

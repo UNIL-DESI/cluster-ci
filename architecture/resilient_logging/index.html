@@ -1117,10 +1117,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy" class="md-nav__link">
+  <a href="#2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy-modes-shadow-committag" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Architecture du Relais Multi-PC (src/runner/log_stream_relay.py)
+        2. Architecture du Relais Multi-PC (src/runner/log_stream_relay.py) — Modes Shadow &amp; Commit/Tag
       
     </span>
   </a>
@@ -1159,16 +1159,20 @@
 <p>Ce document décrit le mécanisme de streaming de logs en direct depuis les workers distants du cluster vers un ou plusieurs terminaux chercheurs <strong>hors VPN</strong>, avec tolérance aux coupures réseau, reprise depuis un autre PC et garantie zéro-fuite en mode <code>--local</code>.</p>
 <h2 id="1-pourquoi-github-actions-ne-suffit-pas-pour-les-logs-en-direct">1. Pourquoi GitHub Actions ne suffit pas pour les logs en direct</h2>
 <p>GitHub Actions (<code>gh run view --log</code>) ne publie les logs d'un job <strong>qu'une fois l'exécution complètement terminée</strong>. Un job long ou bloqué reste donc totalement aveugle via GitHub tant qu'il tourne. Cluster-CI conserve et fait évoluer son <strong>tunnel secondaire <code>ppng.io</code></strong> pour les runs GitOps (hors VPN), tandis que les runs <code>--local</code> lisent exclusivement <code>GET /job_logs/&lt;job_id&gt;?offset=</code> sur le Headnode local (zéro trafic externe ni <code>ppng.io</code>).</p>
-<h2 id="2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy">2. Architecture du Relais Multi-PC (<code>src/runner/log_stream_relay.py</code>)</h2>
-<p>En mode délégation GHA (<code>src/runner/run_research_pipeline.sh</code>), <code>submit_job.py</code> écrit en continu sa sortie dans un fichier temporaire <code>/tmp/cluster_job_${CALLER_COMMIT_SHA}.log</code> (via <code>tee</code>), tandis que le démon Python stdlib <strong><code>src/runner/log_stream_relay.py</code></strong> expose deux canaux HTTPS complémentaires sur <code>ppng.io</code> :</p>
+<h2 id="2-architecture-du-relais-multi-pc-srcrunnerlog_stream_relaypy-modes-shadow-committag">2. Architecture du Relais Multi-PC (<code>src/runner/log_stream_relay.py</code>) — Modes Shadow &amp; Commit/Tag</h2>
+<p>En mode délégation GHA (<code>src/runner/run_research_pipeline.sh</code>), <strong>tous les runs GitOps</strong> — aussi bien les shadow runs <code>cluster-run</code> / <code>cluster-run --resilient</code> que les runs normaux déclenchés par <strong>commit / tag Git</strong> (<code>git tag -f cluster-run &amp;&amp; git push -f origin cluster-run</code> ou <code>workflow_dispatch</code>) — écrivent en continu la sortie de <code>submit_job.py</code> dans <code>/tmp/cluster_job_${CALLER_COMMIT_SHA}.log</code> (via <code>tee</code>), tandis que le démon Python stdlib <strong><code>src/runner/log_stream_relay.py</code></strong> expose deux canaux HTTPS complémentaires sur <code>ppng.io</code> :</p>
 <ol>
 <li><strong>Canal de contrôle multi-PC (<code>cluster-ci-ctl-&lt;sha&gt;</code>) — Reprise instantanée &amp; multi-terminaux</strong> :</li>
 <li>Le relais écoute en boucle <code>GET https://ppng.io/cluster-ci-ctl-&lt;sha&gt;</code> (<code>--max-time 60</code>).</li>
-<li>Lorsqu'un client (<code>cluster-run</code>, <code>cluster-run --resilient</code>, <code>cluster-run attach</code> ou <code>cluster-run jobs</code>) démarre, se reconnecte ou attache depuis un <strong>autre PC hors VPN</strong>, il génère un identifiant éphémère <code>&lt;sid&gt;</code> et envoie un <code>POST</code> JSON <code>{"session": "&lt;sid&gt;", "offset": &lt;octets&gt;}</code>.</li>
+<li>Lorsqu'un client (<code>cluster-run</code>, <code>cluster-run --resilient</code>, <code>cluster-run attach</code>, <code>cluster-run view</code> ou <code>cluster-run jobs</code> → <code>[a N]</code>) démarre, se reconnecte ou attache depuis un <strong>autre PC hors VPN</strong>, il génère un identifiant éphémère <code>&lt;sid&gt;</code> et envoie un <code>POST</code> JSON <code>{"session": "&lt;sid&gt;", "offset": &lt;octets&gt;}</code>.</li>
 <li>Le relais lance immédiatement un thread dédié qui streame le fichier de logs depuis <code>offset</code> (en préservant les 4 premiers Ko d'en-tête avec le <code>job_id</code> puis les derniers 512 Ko si le log dépasse 2 Mo) vers <strong><code>POST https://ppng.io/cluster-ci-log-&lt;sha&gt;-&lt;sid&gt;</code></strong>.</li>
 <li>Plusieurs PC peuvent suivre le même run <strong>simultanément</strong>, et un crash/changement de Wi-Fi sur le PC A ne bloque jamais le PC B (zéro verrouillage par socket TCP zombie).</li>
 <li><strong>Canal primaire rétrocompatible (<code>cluster-ci-log-&lt;sha&gt;</code>)</strong> :</li>
 <li>Maintenu en parallèle dans une boucle qui redémarre proprement à chaque déconnexion client (~0,6 s après fermeture du <code>GET</code>), assurant une compatibilité descendante totale avec les anciens clients <code>cluster-run</code>.</li>
+<li><strong>Continuité par relais détaché Headnode (timeout GHA ou remplacement de workflow non-draft)</strong> :</li>
+<li>Lorsqu'un run approche la limite <code>timeout-minutes</code> de GitHub Actions <strong>ou</strong> qu'un workflow sur branche réelle (commit/tag) est remplacé (<code>SIGTERM</code> non-draft), <code>submit_job.py</code> transmet <code>detach_gha=True, handoff_log_relay=True, commit_sha=&lt;sha&gt;, log_offset=&lt;offset&gt;</code> au Headnode, qui prend aussitôt le relais de <code>log_stream_relay.py</code> jusqu'au marqueur <code>[CLUSTER-CI] JOB_TERMINAL</code>. <code>cluster-run attach</code> / <code>view</code> / <code>jobs</code> détectent automatiquement le marqueur <code>[CLUSTER-CI] GHA_DETACHED_CONTINUING_ON_CLUSTER</code> et reprennent le flux live sans interruption.</li>
+<li><strong>Sécurité du canal (simplicité d'Ockham)</strong> :</li>
+<li>Sur un dépôt GitHub <strong>privé</strong>, l'identifiant <code>headSha</code> (160 bits) n'est accessible qu'aux collaborateurs authentifiés du dépôt et <code>ppng.io</code> fonctionne en transit pur en mémoire (zéro stockage). Sur un dépôt <strong>public</strong>, les logs GitHub Actions sont déjà publics à la fin du run. GitHub ne fournit aucune primitive native simultanément privée à un seul compte utilisateur, lisible depuis <code>gh</code> sur tout PC et accessible au runner GHA (<code>GITHUB_TOKEN</code> est cloisonné au dépôt et les Actions Secrets sont write-only) ; aucune couche de secret additionnelle complexe n'est donc superposée. Tout jeu de données ou log confidentiel utilise exclusivement <code>cluster-run --local</code> (zéro GitHub, zéro <code>ppng.io</code>).</li>
 </ol>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[submit_job.py] ---&gt; [LOG_FILE] ---&gt; [log_stream_relay.py]
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>                                        ├── GET /cluster-ci-ctl-&lt;sha&gt;  &lt;--- POST {session, offset} (PC A / PC B)
