@@ -168,7 +168,7 @@ When multiple eligible workers can execute a ready stage, the scheduler selects 
 You can cancel an active job from the [Dashboard](dashboard.md) by clicking **Stop**. All assigned workers release their containers and reclaim GPU memory within seconds.
 
 ### Auto-Cancellation on New Submissions
-Cluster-CI prevents resource waste by automatically canceling superseded runs (`src/headnode/headnode_service.py:914-975`):
+Cluster-CI prevents resource waste by automatically canceling superseded runs (`src/scheduler/headnode_service.py`):
 
 * **Draft Branches (`cluster-draft/*`)**: Enforces **cross-repository single-run semantics** per researcher. Pushing a new draft commit automatically cancels any older active executions (pending, assigned, running) owned by that user across all repositories.
 * **Local Drafts (`local-draft/*`)**: Automatically cancels older active local runs owned by the same user.

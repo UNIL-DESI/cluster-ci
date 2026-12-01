@@ -53,12 +53,12 @@ else
 fi
 
 echo "🔑 Retrieving temporary Remove Token via API ($API_URL)..."
-RESPONSE=$(curl -sL \
+RESPONSE=$(printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_PAT" | curl -sL \
   -X POST \
+  -K - \
   -H "Accept: application/vnd.github+json" \
-  -H "Authorization: Bearer $GITHUB_PAT" \
   -H "X-GitHub-Api-Version: 2022-11-28" \
-  $API_URL)
+  "$API_URL")
 
 # Secure parse with standard python3
 REMOVE_TOKEN=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('token', ''))")

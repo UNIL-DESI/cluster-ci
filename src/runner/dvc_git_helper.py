@@ -618,6 +618,13 @@ def _get_git_env():
     env["PYTHONUTF8"] = "1"
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
+    if env.get("IS_LOCAL") != "1":
+        git_token = env.get("CLUSTER_CI_GIT_TOKEN") or env.get("GH_TOKEN") or env.get("GITHUB_PAT")
+        askpass = Path(__file__).resolve().with_name("git_askpass.sh")
+        if git_token and askpass.is_file():
+            env["CLUSTER_CI_GIT_TOKEN"] = git_token
+            env["GIT_ASKPASS"] = str(askpass)
+            env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 

@@ -63,9 +63,11 @@ except ImportError:
 try:
     from redaction import redact_secrets
     from service_url import validate_service_url
+    from leaderboard import compute_leaderboard
 except ImportError:
     from src.scheduler.redaction import redact_secrets
     from src.scheduler.service_url import validate_service_url
+    from src.scheduler.leaderboard import compute_leaderboard
 try:
     from runner.host_guard import (
         DEFAULT_PLACEMENT_PRIORITY, HEADNODE_PLACEMENT_PRIORITY
@@ -191,6 +193,19 @@ def local_access():
             return redirect(url_for('dashboard'))
         return render_template('local_access.html', error=True), 401
     return render_template('local_access.html')
+
+
+def _git_auth_env(pat=None):
+    """Build subprocess env for Git HTTPS auth via GIT_ASKPASS (never puts token in argv or .git/config)."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    token = pat or os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
+    if token:
+        askpass = os.path.join(_repo_root, "src", "runner", "git_askpass.sh")
+        if os.path.isfile(askpass):
+            env["CLUSTER_CI_GIT_TOKEN"] = token
+            env["GIT_ASKPASS"] = askpass
+    return env
 
 
 def is_local_revision(repo, rev):
@@ -998,18 +1013,16 @@ def submit_job():
 
         # Prioritize token from submit_job (gh_token) over local GITHUB_PAT
         pat = gh_token or os.environ.get("GITHUB_PAT")
-
-        if pat:
-            repo_url = f"https://x-access-token:{pat}@github.com/{repo}.git"
+        git_env = _git_auth_env(pat)
 
         tmp_dir = tempfile.mkdtemp()
         try:
             # Shallow clone to get dvc.lock
-            subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
-                           check=True, capture_output=True, timeout=30)
+            subprocess.run(["git", "-c", "credential.helper=", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
+                           check=True, capture_output=True, timeout=30, env=git_env)
             # Checkout dvc.lock
             res = subprocess.run(["git", "checkout", "origin/" + branch, "--", "dvc.lock"],
-                                 cwd=tmp_dir, capture_output=True, timeout=10)
+                                 cwd=tmp_dir, capture_output=True, timeout=10, env=git_env)
             if res.returncode == 0:
                 lock_path = os.path.join(tmp_dir, "dvc.lock")
                 if os.path.exists(lock_path):
@@ -2312,14 +2325,14 @@ def find_local_repo(repo_slug, auto_clone=True):
         parts = repo_slug.split('/')
         if len(parts) == 2 and parts[0] and parts[1]:
             pat = os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
-            repo_url = f"https://x-access-token:{pat}@github.com/{repo_slug}.git" if pat else f"https://github.com/{repo_slug}.git"
+            repo_url = f"https://github.com/{repo_slug}.git"
             app.logger.info(f"🔄 Repository '{repo_slug}' not found locally in {REPOS_DIR}. Auto-cloning from GitHub...")
             target_dir = os.path.join(REPOS_DIR, repo_slug)
             os.makedirs(os.path.dirname(target_dir), exist_ok=True)
             try:
                 res = subprocess.run(
-                    ["git", "clone", repo_url, target_dir],
-                    capture_output=True, text=True, timeout=60
+                    ["git", "-c", "credential.helper=", "clone", repo_url, target_dir],
+                    capture_output=True, text=True, timeout=60, env=_git_auth_env(pat)
                 )
                 if res.returncode == 0 and os.path.exists(os.path.join(target_dir, ".git")):
                     app.logger.info(f"✅ Successfully auto-cloned '{repo_slug}' into {target_dir}")
@@ -2398,11 +2411,10 @@ def artifacts(repo_owner, repo_name, rev, file_path):
     try:
         local_repo_path = find_local_repo(repo_slug)
         if local_repo_path:
-            pat = os.environ.get("GITHUB_PAT")
-            if pat:
-                new_url = f"https://x-access-token:{pat}@github.com/{repo_slug}.git"
-                subprocess.run(["git", "remote", "set-url", "origin", new_url], cwd=local_repo_path)
-            subprocess.run(["git", "fetch", "origin"], cwd=local_repo_path, capture_output=True, text=True)
+            pat = os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
+            clean_url = f"https://github.com/{repo_slug}.git"
+            subprocess.run(["git", "remote", "set-url", "origin", clean_url], cwd=local_repo_path, capture_output=True, timeout=5)
+            subprocess.run(["git", "-c", "credential.helper=", "fetch", "origin"], cwd=local_repo_path, capture_output=True, text=True, env=_git_auth_env(pat))
 
         source = local_repo_path if local_repo_path else f"https://github.com/{repo_slug}"
 
@@ -2833,8 +2845,8 @@ def api_run_files(job_id):
     if not commit_hash:
         return jsonify({"error": "Commit hash not found"}), 400
 
-    pat = os.environ.get("GITHUB_PAT")
-    repo_url = f"https://x-access-token:{pat}@github.com/{repo}.git" if pat else f"https://github.com/{repo}.git"
+    pat = os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
+    repo_url = f"https://github.com/{repo}.git"
 
     local_repo_path = find_local_repo(repo)
 
@@ -2847,7 +2859,7 @@ def api_run_files(job_id):
         return [dvc_cmd(), "list", source, "--rev", rev, "--dvc-only", "--json"]
 
     try:
-        env = os.environ.copy()
+        env = _git_auth_env(pat)
 
         # Strategy:
         # 1. Try local headnode repo
@@ -2861,8 +2873,10 @@ def api_run_files(job_id):
             if result.returncode != 0 and "unknown Git revision" in result.stderr:
                 # Local repo is stale — fetch latest commits
                 app.logger.info(f"Fetching latest commits for {repo} (revision {commit_hash[:8]} not found locally)")
-                subprocess.run(["git", "fetch", "--all", "--prune"], cwd=local_repo_path,
-                               capture_output=True, timeout=30)
+                subprocess.run(["git", "remote", "set-url", "origin", repo_url], cwd=local_repo_path,
+                               capture_output=True, timeout=5)
+                subprocess.run(["git", "-c", "credential.helper=", "fetch", "--all", "--prune"], cwd=local_repo_path,
+                               capture_output=True, timeout=30, env=env)
                 result = subprocess.run(cmd, capture_output=True, text=True, env=env)
 
             if result.returncode == 0:
@@ -3219,6 +3233,37 @@ def dashboard():
         return render_template('login.html')
 
     return render_template('dashboard.html', user=session['user'])
+
+
+@app.route('/leaderboard')
+def leaderboard_page():
+    if 'user' not in session:
+        return render_template('login.html')
+
+    return render_template('leaderboard.html', user=session['user'])
+
+
+@app.route('/api/leaderboard', methods=['GET'])
+def api_leaderboard():
+    """Returns live cluster leaderboard analytics (local-network dashboard only)."""
+    has_token = bool(CLUSTER_TOKEN) and check_token()
+    if 'user' not in session and not has_token:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    include_tests = request.args.get("include_tests", "0").strip().lower() in ("1", "true", "yes")
+    include_bots = request.args.get("include_bots", "0").strip().lower() in ("1", "true", "yes")
+    try:
+        with get_db_conn() as conn:
+            payload = compute_leaderboard(
+                conn,
+                _repo_root,
+                include_tests=include_tests,
+                include_bots=include_bots,
+            )
+        return jsonify(payload)
+    except Exception as e:
+        app.logger.error(f"Error computing leaderboard analytics: {e}")
+        return jsonify({"error": "Internal server error", "details": str(e)}), 500
 
 @app.route('/login')
 def login():
@@ -4047,14 +4092,13 @@ def fetch_dvc_file_distributed(repo, rev, file_path, job_info=None):
     local_repo_path = find_local_repo(repo)
     if local_repo_path:
         pat = os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
-        if pat:
-            new_url = f"https://x-access-token:{pat}@github.com/{repo}.git"
-            try:
-                subprocess.run(["git", "remote", "set-url", "origin", new_url], cwd=local_repo_path, capture_output=True, timeout=5)
-            except Exception:
-                pass
+        clean_url = f"https://github.com/{repo}.git"
         try:
-            subprocess.run(["git", "fetch", "--all", "--prune"], cwd=local_repo_path, capture_output=True, timeout=15)
+            subprocess.run(["git", "remote", "set-url", "origin", clean_url], cwd=local_repo_path, capture_output=True, timeout=5)
+        except Exception:
+            pass
+        try:
+            subprocess.run(["git", "-c", "credential.helper=", "fetch", "--all", "--prune"], cwd=local_repo_path, capture_output=True, timeout=15, env=_git_auth_env(pat))
         except Exception as e:
             app.logger.warning(f"git fetch failed in {local_repo_path}: {e}")
 
@@ -4377,12 +4421,11 @@ def api_latest_artifacts(repo):
     local_repo_path = find_local_repo(repo)
     if local_repo_path:
         pat = os.environ.get("GITHUB_PAT") or os.environ.get("GH_TOKEN")
-        if pat:
-            new_url = f"https://x-access-token:{pat}@github.com/{repo}.git"
-            try:
-                subprocess.run(["git", "remote", "set-url", "origin", new_url], cwd=local_repo_path, capture_output=True, timeout=5)
-            except Exception:
-                pass
+        clean_url = f"https://github.com/{repo}.git"
+        try:
+            subprocess.run(["git", "remote", "set-url", "origin", clean_url], cwd=local_repo_path, capture_output=True, timeout=5)
+        except Exception:
+            pass
 
         should_fetch = is_force
         if not should_fetch:
@@ -4394,7 +4437,7 @@ def api_latest_artifacts(repo):
 
         if should_fetch:
             try:
-                subprocess.run(["git", "fetch", "--all", "--prune"], cwd=local_repo_path, capture_output=True, timeout=15)
+                subprocess.run(["git", "-c", "credential.helper=", "fetch", "--all", "--prune"], cwd=local_repo_path, capture_output=True, timeout=15, env=_git_auth_env(pat))
                 with git_fetch_lock:
                     last_git_fetch_time[repo] = time.time()
             except Exception as e:

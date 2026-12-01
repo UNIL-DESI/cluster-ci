@@ -148,6 +148,30 @@ git tag -f cluster-run && git push -f origin cluster-run
 
 ---
 
+## 6. Lab Etiquette, Fair-Share & Preemption Resilience
+
+To maintain a productive, reproducible, and equitable research environment across all cluster users, observe the following operational rules:
+
+### Mandatory Orchestrator & DVC-First Workflow (No Direct GPU Bypass)
+All compute and GPU workloads must be submitted through the Cluster-CI orchestrator using `cluster-run` or Git automation tags (`cluster-run`, `cluster-run-skip-code`).
+* **No Direct SSH GPU Execution**: Bypassing the scheduler via interactive SSH sessions or background `tmux` jobs on compute nodes (`isipol09`, `HEC45801`, `HEC45803`) breaks hardware telemetry accounting and risks OOM-killing concurrently scheduled jobs.
+* **Reproducibility via `dvc.yaml`**: Wrapping every computation in DVC stages ensures automatic artifact caching, P2P transfer, and full commit-level provenance.
+
+### Choosing the Right Priority (`extra_low`, `low`, `normal`, `high`)
+Select the priority matching your workload in `.cluster-ci` (`PRIORITY=...`) or via `cluster-run --priority <level>`:
+* **`normal` (Default, 24 h max)**: Standard priority for everyday research runs and iterative development. Immune to other `normal` jobs and can preempt `extra_low` stages when no worker is free.
+* **`high` (24 h max)**: Reserved for urgent conference deadlines or quick validation runs. When no eligible worker is free, a `high` job can preempt running `extra_low` (first) or `low` stages across all users, **including your own lower-priority jobs**.
+* **`low` (48 h max)**: Recommended for overnight hyperparameter sweeps and non-urgent baselines. Immune to `normal` jobs, preemptible by `high` jobs when the cluster is full, and automatically requeued in `ready` state with its runtime clock paused and reset upon resumption.
+* **`extra_low` (Unlimited runtime)**: Designed for multi-day checkpointed workloads that opportunistically soak up idle GPU capacity. Preemptible by any `normal` or `high` job whenever no worker is free, with zero preemption cap.
+
+### Stage Granularity & Checkpointing for Preemption Resilience
+When running `low` or `extra_low` workloads:
+* **Graceful `SIGTERM` Window**: On preemption, the worker agent issues `SIGTERM` (`docker stop -t 25` inside a 35-second runner grace window, `src/scheduler/worker_agent.py` and `src/runner/branch_executor.py`) before `SIGKILL`.
+* **Persistent Checkpoints (`persist: true`)**: Declare checkpoint directories with `persist: true` in `dvc.yaml` so the cluster automatically preserves partial checkpoints on the Headnode LAN during preemption and restores them when your stage resumes (even on a different worker).
+* **Modular DVC Stages**: Split monolithic pipelines into granular stages (data prep, training, evaluation) so completed stages remain cached and are never recomputed.
+
+---
+
 Once you have completed this onboarding, you are ready to run your first job. Proceed to the **[Command-Line Client Guide](client.md)**.
 
 > [!TIP]

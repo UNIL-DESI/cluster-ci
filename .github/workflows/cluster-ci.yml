@@ -61,5 +61,6 @@ jobs:
       - name: Run Orchestrator
         env:
           ALL_GITHUB_SECRETS: ${{ toJSON(secrets) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SKIP_CODE_INVALIDATION: ${{ github.event.inputs.skip_code_invalidation == 'true' && '1' || '' }}
-        run: /usr/local/bin/cluster-ci-run "${{ github.repository }}" "${{ github.head_ref || github.ref_name }}" "${{ secrets.GITHUB_TOKEN }}"
+        run: /usr/local/bin/cluster-ci-run "${{ github.repository }}" "${{ github.head_ref || github.ref_name }}"

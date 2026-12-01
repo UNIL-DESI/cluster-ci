@@ -37,6 +37,20 @@ except ImportError:
             DEFAULT_STORAGE_GB = 0.0
 
 
+def _git_auth_env(token=None):
+    """Build subprocess env for Git HTTPS auth via GIT_ASKPASS (never in CLI argv)."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if token:
+        askpass = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runner", "git_askpass.sh")
+        )
+        if os.path.isfile(askpass):
+            env["CLUSTER_CI_GIT_TOKEN"] = token
+            env["GIT_ASKPASS"] = askpass
+    return env
+
+
 def get_planner_module_name():
     """Retourne le module du planificateur W1 (src.planner.stage_plan).
 
@@ -379,14 +393,12 @@ def get_ram_requirement(repo=None, branch=None, is_local=False, local_repo_path=
         tmp_dir = tempfile.mkdtemp()
         try:
             gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_PAT")
-            if gh_token:
-                repo_url = f"https://x-access-token:{gh_token}@github.com/{repo}.git"
-            else:
-                repo_url = f"https://github.com/{repo}.git"
-            subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
-                           check=True, capture_output=True, timeout=30)
+            repo_url = f"https://github.com/{repo}.git"
+            git_env = _git_auth_env(gh_token)
+            subprocess.run(["git", "-c", "credential.helper=", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
+                           check=True, capture_output=True, timeout=30, env=git_env)
             subprocess.run(["git", "checkout", "HEAD", "--", ".cluster-ci"],
-                           cwd=tmp_dir, check=True, capture_output=True, timeout=10)
+                           cwd=tmp_dir, check=True, capture_output=True, timeout=10, env=git_env)
             ci_file = os.path.join(tmp_dir, ".cluster-ci")
             if os.path.exists(ci_file):
                 with open(ci_file, 'r') as f:
@@ -474,15 +486,13 @@ def submit_job(headnode_url, repo, branch, gh_token=None, env_vars=None, commit_
         import tempfile, subprocess, shutil
         tmp_dir = tempfile.mkdtemp()
         try:
-            gh_token_inner = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_PAT")
-            if gh_token_inner:
-                repo_url = f"https://x-access-token:{gh_token_inner}@github.com/{repo}.git"
-            else:
-                repo_url = f"https://github.com/{repo}.git"
-            subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
-                           check=True, capture_output=True, timeout=30)
+            gh_token_inner = gh_token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_PAT")
+            repo_url = f"https://github.com/{repo}.git"
+            git_env = _git_auth_env(gh_token_inner)
+            subprocess.run(["git", "-c", "credential.helper=", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
+                           check=True, capture_output=True, timeout=30, env=git_env)
             subprocess.run(["git", "checkout", "HEAD", "--", ".cluster-ci"],
-                           cwd=tmp_dir, check=True, capture_output=True, timeout=10)
+                           cwd=tmp_dir, check=True, capture_output=True, timeout=10, env=git_env)
             ci_file = os.path.join(tmp_dir, ".cluster-ci")
             if os.path.exists(ci_file):
                 with open(ci_file, 'r') as f:
@@ -1466,8 +1476,9 @@ if __name__ == '__main__':
             print(f"⚠️ Failed to parse ALL_GITHUB_SECRETS: {e}")
 
     local_repo_path = args.local_repo_path or (os.path.abspath(os.getcwd()) if args.local else None)
+    effective_gh_token = args.gh_token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_PAT")
     job_id = submit_job(
-        args.headnode, args.repo, args.branch, args.gh_token, env_vars,
+        args.headnode, args.repo, args.branch, effective_gh_token, env_vars,
         is_local=args.local, local_repo_path=local_repo_path, repo_dir=args.repo_dir,
         stages=args.stages, priority=args.priority
     )

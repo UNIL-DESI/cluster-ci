@@ -252,12 +252,19 @@ class DockerRunner:
             # A worktree's .git file uses this absolute host path. DVC needs to
             # resolve it inside the container too; it is private local metadata.
             cmd.extend(["-v", f"{git_common_dir}:{git_common_dir}"])
+        proc_env = os.environ.copy()
         if env:
             for k, v in env.items():
-                cmd.extend(["-e", f"{k}={v}"])
+                key = str(k)
+                val = str(v)
+                if key == "CLUSTER_CI_MODE":
+                    cmd.extend(["-e", f"{key}={val}"])
+                else:
+                    proc_env[key] = val
+                    cmd.extend(["-e", key])
         cmd.extend([image, "-f", "/dev/null"])
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=proc_env)
         return res.returncode
 
     def stop_container(self, container_name: str, timeout: int = 25) -> int:
@@ -286,9 +293,16 @@ class DockerRunner:
         cmd = [self.docker_cmd, "exec"]
         if user:
             cmd.extend(["--user", user])
+        proc_env = os.environ.copy()
         if env:
             for k, v in env.items():
-                cmd.extend(["-e", f"{k}={v}"])
+                key = str(k)
+                val = str(v)
+                if key == "CLUSTER_CI_MODE":
+                    cmd.extend(["-e", f"{key}={val}"])
+                else:
+                    proc_env[key] = val
+                    cmd.extend(["-e", key])
         cmd.extend([container_name, "bash", "-c", command])
 
         proc = subprocess.Popen(
@@ -297,6 +311,7 @@ class DockerRunner:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=proc_env,
         )
         captured = []
         if proc.stdout:

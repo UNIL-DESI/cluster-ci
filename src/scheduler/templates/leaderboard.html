@@ -1,0 +1,1512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cluster-CI — Hall of Fame &amp; Leaderboard</title>
+    <script>
+        (function() {
+            try {
+                const savedTheme = localStorage.getItem('cluster_theme');
+                const theme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+                document.documentElement.setAttribute('data-theme', theme);
+            } catch (e) {
+                document.documentElement.setAttribute('data-theme', 'light');
+            }
+        })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <style>
+        :root, [data-theme="light"] {
+            --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            --font-mono: 'Fira Code', 'Courier New', Courier, monospace;
+            --primary: #ea580c;
+            --primary-hover: #c2410c;
+            --primary-light: #fff7ed;
+            --primary-border: rgba(234, 88, 12, 0.25);
+            --success: #059669;
+            --success-light: #ecfdf5;
+            --info: #0d9488;
+            --info-light: #f0fdfa;
+            --danger: #ef4444;
+            --danger-light: #fef2f2;
+            --warning: #d97706;
+            --warning-light: #fffbeb;
+            --bg-page: #f8fafc;
+            --bg-card: #ffffff;
+            --bg-subtle: #f1f5f9;
+            --border-color: #cbd5e1;
+            --text-primary: #0f172a;
+            --text-secondary: #334155;
+            --text-muted: #64748b;
+            --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+            --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.08);
+            --shadow-lg: 0 14px 28px -8px rgba(15, 23, 42, 0.12);
+            --gold-bg: linear-gradient(145deg, #fef9c3 0%, #fde68a 52%, #fcd34d 100%);
+            --gold-border: #eab308;
+            --gold-text: #713f12;
+            --silver-bg: linear-gradient(145deg, #f8fafc 0%, #e2e8f0 100%);
+            --silver-border: #94a3b8;
+            --silver-text: #334155;
+            --bronze-bg: linear-gradient(145deg, #ffedd5 0%, #fed7aa 100%);
+            --bronze-border: #d97706;
+            --bronze-text: #7c2d12;
+            --chart-grid: rgba(148, 163, 184, 0.25);
+            --chart-tick: #475569;
+        }
+
+        [data-theme="dark"] {
+            --primary: #f97316;
+            --primary-hover: #fb923c;
+            --primary-light: rgba(249, 115, 22, 0.16);
+            --primary-border: rgba(249, 115, 22, 0.35);
+            --success: #10b981;
+            --success-light: rgba(16, 185, 129, 0.15);
+            --info: #14b8a6;
+            --info-light: rgba(20, 184, 166, 0.15);
+            --danger: #f87171;
+            --danger-light: rgba(248, 113, 113, 0.15);
+            --warning: #fbbf24;
+            --warning-light: rgba(251, 191, 36, 0.15);
+            --bg-page: #0b0f19;
+            --bg-card: #111827;
+            --bg-subtle: #1f2937;
+            --border-color: #374151;
+            --text-primary: #f9fafb;
+            --text-secondary: #cbd5e1;
+            --text-muted: #94a3b8;
+            --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.35);
+            --shadow-md: 0 6px 16px -3px rgba(0, 0, 0, 0.45);
+            --shadow-lg: 0 18px 34px -8px rgba(0, 0, 0, 0.6);
+            --gold-bg: linear-gradient(145deg, rgba(250, 204, 21, 0.26) 0%, rgba(234, 179, 8, 0.14) 100%);
+            --gold-border: rgba(250, 204, 21, 0.65);
+            --gold-text: #fef08a;
+            --silver-bg: linear-gradient(145deg, rgba(148, 163, 184, 0.22) 0%, rgba(100, 116, 139, 0.12) 100%);
+            --silver-border: rgba(148, 163, 184, 0.55);
+            --silver-text: #e2e8f0;
+            --bronze-bg: linear-gradient(145deg, rgba(234, 88, 12, 0.24) 0%, rgba(180, 83, 9, 0.12) 100%);
+            --bronze-border: rgba(251, 146, 60, 0.55);
+            --bronze-text: #fed7aa;
+            --chart-grid: rgba(148, 163, 184, 0.16);
+            --chart-tick: #cbd5e1;
+        }
+
+        body {
+            font-family: var(--font-sans);
+            background-color: var(--bg-page) !important;
+            color: var(--text-primary) !important;
+            -webkit-font-smoothing: antialiased;
+            padding-bottom: 4.5rem;
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+
+        .navbar-premium {
+            background: var(--bg-card) !important;
+            border-bottom: 1px solid var(--border-color) !important;
+            box-shadow: var(--shadow-sm);
+            padding: 0.6rem 0;
+        }
+        .navbar-premium .navbar-brand {
+            font-weight: 700;
+            color: var(--text-primary) !important;
+            letter-spacing: -0.025em;
+            font-size: 1.2rem;
+            display: inline-flex;
+            align-items: center;
+        }
+        .navbar-premium .navbar-brand i {
+            color: var(--primary) !important;
+        }
+        .navbar-premium .navbar-text {
+            color: var(--text-secondary) !important;
+        }
+        .navbar-premium .navbar-text strong {
+            color: var(--text-primary) !important;
+        }
+
+        .btn-nav-pill {
+            background: var(--bg-subtle) !important;
+            border: 1px solid var(--border-color) !important;
+            color: var(--text-primary) !important;
+            border-radius: 999px !important;
+            padding: 0.32rem 0.85rem !important;
+            font-size: 0.84rem !important;
+            font-weight: 600 !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            gap: 6px !important;
+            text-decoration: none !important;
+            transition: all 0.16s ease !important;
+        }
+        .btn-nav-pill:hover {
+            border-color: var(--primary) !important;
+            color: var(--primary) !important;
+            background: var(--primary-light) !important;
+        }
+        .btn-nav-pill.active {
+            background: var(--primary) !important;
+            color: #ffffff !important;
+            border-color: var(--primary) !important;
+        }
+
+        #theme-toggle-btn {
+            background: var(--bg-subtle) !important;
+            color: var(--text-primary) !important;
+            border: 1px solid var(--border-color) !important;
+            border-radius: 8px !important;
+            padding: 4px 10px !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            transition: all 0.2s ease !important;
+        }
+        #theme-toggle-btn:hover {
+            background: var(--primary-light) !important;
+            border-color: var(--primary-border) !important;
+            color: var(--primary) !important;
+        }
+
+        .btn-logout {
+            background: transparent !important;
+            border: 1px solid var(--border-color) !important;
+            color: var(--text-secondary) !important;
+            border-radius: 8px !important;
+            padding: 0.35rem 0.75rem !important;
+            font-size: 0.85rem !important;
+            font-weight: 500 !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            gap: 4px !important;
+            text-decoration: none !important;
+            transition: all 0.15s ease !important;
+        }
+        .btn-logout:hover {
+            background: var(--bg-subtle) !important;
+            color: var(--primary) !important;
+            border-color: var(--primary) !important;
+        }
+
+        /* Hero Banner */
+        .hero-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 16px;
+            padding: 1.5rem 1.75rem;
+            box-shadow: var(--shadow-md);
+            position: relative;
+            overflow: hidden;
+        }
+        .hero-panel::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 4px;
+            background: linear-gradient(90deg, #f59e0b 0%, #ea580c 50%, #0d9488 100%);
+        }
+        .hero-title {
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            font-size: 1.65rem;
+            margin: 0;
+        }
+        .hero-sub {
+            color: var(--text-muted);
+            font-size: 0.92rem;
+            margin-top: 0.35rem;
+        }
+
+        /* KPI Ribbon */
+        .kpi-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 14px;
+            padding: 1.05rem 1.2rem;
+            box-shadow: var(--shadow-sm);
+            height: 100%;
+            transition: transform 0.18s ease, box-shadow 0.18s ease;
+        }
+        .kpi-card:hover {
+            transform: translateY(-2px);
+            box-shadow: var(--shadow-md);
+        }
+        .kpi-label {
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+        }
+        .kpi-value {
+            font-family: var(--font-mono);
+            font-size: 1.65rem;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-top: 0.25rem;
+            line-height: 1.15;
+        }
+        .kpi-foot {
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            margin-top: 0.25rem;
+        }
+
+        /* Section Cards */
+        .lb-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 16px;
+            box-shadow: var(--shadow-md);
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+        }
+        .lb-card-header {
+            padding: 1rem 1.3rem 0.75rem;
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.6rem;
+        }
+        .lb-card-title {
+            font-size: 1.02rem;
+            font-weight: 700;
+            margin: 0;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .lb-card-sub {
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-top: 0.15rem;
+        }
+        .lb-card-body {
+            padding: 1.2rem 1.3rem 1.3rem;
+            flex: 1;
+        }
+
+        /* Metric Tabs */
+        .pill-tabs {
+            display: inline-flex;
+            background: var(--bg-subtle);
+            border: 1px solid var(--border-color);
+            border-radius: 999px;
+            padding: 3px;
+            gap: 2px;
+        }
+        .pill-tab-btn {
+            border: none;
+            background: transparent;
+            color: var(--text-secondary);
+            font-size: 0.8rem;
+            font-weight: 600;
+            padding: 0.3rem 0.78rem;
+            border-radius: 999px;
+            cursor: pointer;
+            transition: all 0.16s ease;
+        }
+        .pill-tab-btn:hover {
+            color: var(--text-primary);
+        }
+        .pill-tab-btn.active {
+            background: var(--primary);
+            color: #ffffff;
+            box-shadow: var(--shadow-sm);
+        }
+
+        /* Podium */
+        .podium-stage {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            align-items: end;
+            gap: 1rem;
+            padding: 1.5rem 0.5rem 0.5rem;
+            max-width: 920px;
+            margin: 0 auto;
+        }
+        @media (max-width: 767px) {
+            .podium-stage {
+                grid-template-columns: 1fr;
+                align-items: stretch;
+            }
+            .podium-slot-1 { order: 1 !important; }
+            .podium-slot-2 { order: 2 !important; }
+            .podium-slot-3 { order: 3 !important; }
+            .podium-pedestal { min-height: auto !important; }
+        }
+        .podium-slot {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            text-align: center;
+        }
+        .podium-slot-2 { order: 1; }
+        .podium-slot-1 { order: 2; }
+        .podium-slot-3 { order: 3; }
+
+        .podium-crown {
+            font-size: 1.75rem;
+            line-height: 1;
+            margin-bottom: 0.3rem;
+            animation: float-crown 2.8s ease-in-out infinite;
+        }
+        @keyframes float-crown {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-5px); }
+        }
+        .podium-avatar {
+            width: 58px;
+            height: 58px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 800;
+            font-size: 1.15rem;
+            letter-spacing: -0.02em;
+            margin-bottom: 0.55rem;
+            border: 3px solid var(--border-color);
+            background: var(--bg-subtle);
+            color: var(--text-primary);
+            box-shadow: var(--shadow-md);
+        }
+        .podium-slot-1 .podium-avatar {
+            width: 68px;
+            height: 68px;
+            font-size: 1.35rem;
+            border-color: var(--gold-border);
+            background: var(--gold-bg);
+            color: var(--gold-text);
+        }
+        .podium-slot-2 .podium-avatar {
+            border-color: var(--silver-border);
+            background: var(--silver-bg);
+            color: var(--silver-text);
+        }
+        .podium-slot-3 .podium-avatar {
+            border-color: var(--bronze-border);
+            background: var(--bronze-bg);
+            color: var(--bronze-text);
+        }
+        .podium-name {
+            font-weight: 700;
+            font-size: 1rem;
+            color: var(--text-primary);
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .podium-alias {
+            font-size: 0.72rem;
+            color: var(--text-muted);
+            margin-bottom: 0.5rem;
+        }
+        .podium-pedestal {
+            width: 100%;
+            border-radius: 14px 14px 8px 8px;
+            padding: 1rem 0.9rem;
+            border: 1.5px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            box-shadow: var(--shadow-md);
+            transition: transform 0.2s ease;
+        }
+        .podium-pedestal:hover {
+            transform: translateY(-3px);
+        }
+        .podium-slot-1 .podium-pedestal {
+            min-height: 175px;
+            background: var(--gold-bg);
+            border-color: var(--gold-border);
+            color: var(--gold-text);
+        }
+        .podium-slot-2 .podium-pedestal {
+            min-height: 142px;
+            background: var(--silver-bg);
+            border-color: var(--silver-border);
+            color: var(--silver-text);
+        }
+        .podium-slot-3 .podium-pedestal {
+            min-height: 120px;
+            background: var(--bronze-bg);
+            border-color: var(--bronze-border);
+            color: var(--bronze-text);
+        }
+        .podium-medal {
+            font-size: 1.5rem;
+            line-height: 1;
+        }
+        .podium-stat {
+            font-family: var(--font-mono);
+            font-size: 1.45rem;
+            font-weight: 800;
+            margin: 0.35rem 0 0.2rem;
+        }
+        .podium-meta {
+            font-size: 0.77rem;
+            opacity: 0.88;
+        }
+
+        /* Fun Awards */
+        .award-card {
+            background: var(--bg-subtle);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 0.85rem 1rem;
+            display: flex;
+            align-items: flex-start;
+            gap: 0.75rem;
+            height: 100%;
+            transition: transform 0.16s ease, border-color 0.16s ease;
+        }
+        .award-card:hover {
+            transform: translateY(-2px);
+            border-color: var(--primary);
+        }
+        .award-icon {
+            font-size: 1.55rem;
+            line-height: 1;
+            flex-shrink: 0;
+            margin-top: 2px;
+        }
+        .award-title {
+            font-size: 0.74rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--text-muted);
+        }
+        .award-winner {
+            font-size: 0.96rem;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-top: 1px;
+        }
+        .award-stat {
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: var(--primary);
+        }
+        .award-sub {
+            font-size: 0.74rem;
+            color: var(--text-muted);
+            margin-top: 2px;
+        }
+
+        /* Chart containers */
+        .chart-box {
+            position: relative;
+            height: 290px;
+            width: 100%;
+        }
+        .chart-box-tall {
+            position: relative;
+            height: 320px;
+            width: 100%;
+        }
+
+        /* Table styling */
+        .lb-table {
+            color: var(--text-primary) !important;
+            margin-bottom: 0;
+            font-size: 0.86rem;
+        }
+        .lb-table thead th {
+            background: var(--bg-subtle) !important;
+            color: var(--text-secondary) !important;
+            border-color: var(--border-color) !important;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            font-weight: 700;
+            cursor: pointer;
+            user-select: none;
+            white-space: nowrap;
+        }
+        .lb-table thead th:hover {
+            color: var(--primary) !important;
+        }
+        .lb-table tbody td {
+            background: transparent !important;
+            color: var(--text-primary) !important;
+            border-color: var(--border-color) !important;
+            vertical-align: middle;
+        }
+        .lb-table tbody tr:hover td {
+            background: var(--bg-subtle) !important;
+        }
+        .mono {
+            font-family: var(--font-mono);
+        }
+
+        .prio-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 0.18rem 0.55rem;
+            border-radius: 999px;
+            font-family: var(--font-mono);
+            font-size: 0.76rem;
+            font-weight: 600;
+        }
+        .prio-high { background: rgba(239, 68, 68, 0.15); color: #ef4444; }
+        .prio-normal { background: rgba(234, 88, 12, 0.15); color: var(--primary); }
+        .prio-low { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
+        .prio-extra { background: rgba(13, 148, 136, 0.16); color: var(--info); }
+
+        .empty-state {
+            text-align: center;
+            padding: 2.5rem 1rem;
+            color: var(--text-muted);
+            font-size: 0.9rem;
+        }
+
+        .form-check-input:checked {
+            background-color: var(--primary);
+            border-color: var(--primary);
+        }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-premium">
+        <div class="container">
+            <div class="d-flex align-items-center flex-wrap gap-2">
+                <a class="navbar-brand mb-0" href="/"><i class="bi bi-cpu-fill me-2"></i>Cluster-CI</a>
+                <a href="/" class="btn btn-sm btn-nav-pill ms-2">
+                    <i class="bi bi-arrow-left"></i><span>Dashboard</span>
+                </a>
+                <a href="/leaderboard" class="btn btn-sm btn-nav-pill active">
+                    <span>🏆</span><span>Leaderboard</span>
+                </a>
+            </div>
+            <div class="d-flex align-items-center">
+                <button id="theme-toggle-btn" class="btn btn-sm me-3" onclick="toggleTheme()" title="Toggle theme">
+                    <i id="theme-toggle-icon" class="bi bi-sun-fill text-warning"></i>
+                </button>
+                <div class="navbar-text d-flex align-items-center">
+                    <span><i class="bi bi-person-circle me-1"></i> <strong>{{ user.login | default('admin') if user is defined and user else 'admin' }}</strong></span>
+                    <a href="{{ url_for('logout') if url_for is defined else '/logout' }}" class="btn btn-logout ms-3">
+                        <i class="bi bi-box-arrow-right me-1"></i>Sign out
+                    </a>
+                </div>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <!-- Hero & Controls -->
+        <div class="hero-panel mb-4">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
+                <div>
+                    <h1 class="hero-title">🏆 Cluster-CI Hall of Fame</h1>
+                    <div class="hero-sub" id="hero-subtitle">
+                        Live compute champions, code architects, crash statistics, peak seasons &amp; priority etiquette.
+                    </div>
+                </div>
+                <div class="d-flex flex-wrap align-items-center gap-3">
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="toggle-tests">
+                        <label class="form-check-label small" for="toggle-tests">Include E2E test accounts</label>
+                    </div>
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="toggle-bots">
+                        <label class="form-check-label small" for="toggle-bots">Include bot commits</label>
+                    </div>
+                    <button id="btn-refresh" class="btn btn-sm btn-nav-pill" onclick="loadLeaderboard()">
+                        <i class="bi bi-arrow-clockwise"></i><span>Refresh</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Loading / Error Banner -->
+        <div id="lb-loading" class="text-center py-5">
+            <div class="spinner-border" style="color: var(--primary);" role="status">
+                <span class="visually-hidden">Loading leaderboard...</span>
+            </div>
+            <div class="mt-2 small text-muted">Crunching SQLite compute history &amp; Git logs...</div>
+        </div>
+        <div id="lb-error" class="alert alert-danger d-none" role="alert"></div>
+
+        <div id="lb-content" class="d-none">
+            <!-- KPI Summary Ribbon -->
+            <div class="row g-3 mb-4">
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="kpi-label">⏱️ Wall-Clock Compute</div>
+                        <div class="kpi-value" id="kpi-hours">—</div>
+                        <div class="kpi-foot" id="kpi-hours-sub">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="kpi-label">🚀 Compute Jobs</div>
+                        <div class="kpi-value" id="kpi-jobs">—</div>
+                        <div class="kpi-foot" id="kpi-jobs-sub">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="kpi-label">🧩 DAG Stages</div>
+                        <div class="kpi-value" id="kpi-stages">—</div>
+                        <div class="kpi-foot" id="kpi-stages-sub">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="kpi-label">💻 cluster-ci Commits</div>
+                        <div class="kpi-value" id="kpi-commits">—</div>
+                        <div class="kpi-foot" id="kpi-commits-sub">—</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Compute Champions Podium -->
+            <div class="lb-card mb-4">
+                <div class="lb-card-header">
+                    <div>
+                        <h2 class="lb-card-title">🥇 Compute Champions Podium</h2>
+                        <div class="lb-card-sub">Switch between wall-clock hours, total jobs submitted, and DVC DAG stages executed.</div>
+                    </div>
+                    <div class="pill-tabs" role="tablist" aria-label="Podium metric selector">
+                        <button class="pill-tab-btn active" data-podium-metric="hours" onclick="setPodiumMetric('hours')">⏱️ Hours</button>
+                        <button class="pill-tab-btn" data-podium-metric="jobs" onclick="setPodiumMetric('jobs')">🚀 Jobs</button>
+                        <button class="pill-tab-btn" data-podium-metric="stages" onclick="setPodiumMetric('stages')">🧩 Stages</button>
+                    </div>
+                </div>
+                <div class="lb-card-body">
+                    <div id="podium-container"></div>
+                </div>
+            </div>
+
+            <!-- Fun Awards Strip -->
+            <div class="lb-card mb-4" id="awards-section">
+                <div class="lb-card-header">
+                    <div>
+                        <h2 class="lb-card-title">🏅 Fun Lab Trophies</h2>
+                        <div class="lb-card-sub">Automatically awarded from real cluster telemetry — zero hardcoding, zero mercy.</div>
+                    </div>
+                </div>
+                <div class="lb-card-body">
+                    <div class="row g-3" id="awards-grid"></div>
+                </div>
+            </div>
+
+            <!-- Row 1: Code Contributors + Hall of Crashes -->
+            <div class="row g-4 mb-4">
+                <div class="col-lg-6">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">💻 Top cluster-ci Code Contributors</h2>
+                                <div class="lb-card-sub" id="contributors-sub">Live Git history on deployed branch (merged across aliases).</div>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box" id="chart-contributors-wrap">
+                                <canvas id="chart-contributors"></canvas>
+                            </div>
+                            <div class="d-flex flex-wrap gap-2 mt-3" id="contributors-badges"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">💥 Hall of Crashes &amp; Errors</h2>
+                                <div class="lb-card-sub">Failed vs completed jobs per researcher — hover for failure rate &amp; OOM kills.</div>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box" id="chart-crashes-wrap">
+                                <canvas id="chart-crashes"></canvas>
+                            </div>
+                            <div class="d-flex flex-wrap gap-2 mt-3" id="crashes-badges"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Row 2: Busiest Months + Weekday / Hourly Rhythm -->
+            <div class="row g-4 mb-4">
+                <div class="col-lg-7">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">📅 Busiest Periods of the Year</h2>
+                                <div class="lb-card-sub">Monthly wall-clock compute hours (bars) overlaid with job submissions (line).</div>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box-tall" id="chart-monthly-wrap">
+                                <canvas id="chart-monthly"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">⏰ Cluster Rhythm</h2>
+                                <div class="lb-card-sub">When do researchers push the hardest?</div>
+                            </div>
+                            <div class="pill-tabs">
+                                <button class="pill-tab-btn active" data-rhythm="weekday" onclick="setRhythmMode('weekday')">Weekday</button>
+                                <button class="pill-tab-btn" data-rhythm="hourly" onclick="setRhythmMode('hourly')">24h UTC</button>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box-tall" id="chart-rhythm-wrap">
+                                <canvas id="chart-rhythm"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Row 3: Priority Stacked Barplot + Average Priority Score -->
+            <div class="row g-4 mb-4">
+                <div class="col-lg-7">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">🚦 Priority Distribution per Researcher</h2>
+                                <div class="lb-card-sub">Breakdown across <code>extra_low</code>, <code>low</code>, <code>normal</code>, and <code>high</code>.</div>
+                            </div>
+                            <div class="pill-tabs">
+                                <button class="pill-tab-btn active" data-prio-scope="jobs" onclick="setPriorityScope('jobs')">Jobs</button>
+                                <button class="pill-tab-btn" data-prio-scope="stages" onclick="setPriorityScope('stages')">DAG Stages</button>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box-tall" id="chart-priorities-wrap">
+                                <canvas id="chart-priorities"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="lb-card">
+                        <div class="lb-card-header">
+                            <div>
+                                <h2 class="lb-card-title">⚖️ Average Priority Score</h2>
+                                <div class="lb-card-sub">Scale: <code>0</code> extra_low · <code>1</code> low · <code>2</code> normal · <code>3</code> high.</div>
+                            </div>
+                        </div>
+                        <div class="lb-card-body">
+                            <div class="chart-box-tall" id="chart-avg-prio-wrap">
+                                <canvas id="chart-avg-prio"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Full Breakdown Table -->
+            <div class="lb-card">
+                <div class="lb-card-header">
+                    <div>
+                        <h2 class="lb-card-title">📊 Full Researcher Scorecard</h2>
+                        <div class="lb-card-sub">Click any column header to re-sort. Local experiment labels are dynamically grouped by prefix.</div>
+                    </div>
+                    <span class="small text-muted mono" id="generated-at-label"></span>
+                </div>
+                <div class="lb-card-body p-0">
+                    <div class="table-responsive">
+                        <table class="table lb-table align-middle">
+                            <thead>
+                                <tr>
+                                    <th onclick="sortTable('username')">Researcher</th>
+                                    <th class="text-end" onclick="sortTable('wall_hours')">Compute (h)</th>
+                                    <th class="text-end" onclick="sortTable('total_jobs')">Jobs</th>
+                                    <th class="text-end" onclick="sortTable('job_success_rate_pct')">Success %</th>
+                                    <th class="text-end" onclick="sortTable('failed_jobs')">Failed Jobs</th>
+                                    <th class="text-end" onclick="sortTable('failed_stages')">Failed Stages</th>
+                                    <th class="text-end" onclick="sortTable('oom_kills')">OOMs</th>
+                                    <th class="text-end" onclick="sortTable('avg_priority_score')">Avg Priority</th>
+                                    <th class="text-end" onclick="sortTable('preempt_count')">Preempts</th>
+                                    <th class="text-end" onclick="sortTable('local_jobs')">Local / GitOps</th>
+                                </tr>
+                            </thead>
+                            <tbody id="scorecard-tbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let lbData = null;
+        let podiumMetric = 'hours';
+        let rhythmMode = 'weekday';
+        let priorityScope = 'jobs';
+        let tableSortKey = 'wall_hours';
+        let tableSortAsc = false;
+        const charts = {};
+
+        function updateThemeIcon() {
+            const theme = document.documentElement.getAttribute('data-theme') || 'light';
+            const icon = document.getElementById('theme-toggle-icon');
+            if (!icon) return;
+            if (theme === 'dark') {
+                icon.className = 'bi bi-moon-stars-fill text-warning';
+            } else {
+                icon.className = 'bi bi-sun-fill text-warning';
+            }
+        }
+
+        function toggleTheme() {
+            const current = document.documentElement.getAttribute('data-theme') || 'light';
+            const next = current === 'dark' ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', next);
+            try { localStorage.setItem('cluster_theme', next); } catch (e) {}
+            updateThemeIcon();
+            if (lbData) renderAllCharts();
+        }
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function getInitials(name) {
+            const cleaned = String(name || '?').replace(/[^A-Za-z0-9 _-]/g, '').trim();
+            const parts = cleaned.split(/[\s_-]+/).filter(Boolean);
+            if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+            return cleaned.slice(0, 2).toUpperCase() || '?';
+        }
+
+        function cssVar(name) {
+            return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        }
+
+        function fmtNum(val, decimals = 0) {
+            if (val === null || val === undefined || Number.isNaN(Number(val))) return '—';
+            return Number(val).toLocaleString(undefined, {
+                minimumFractionDigits: decimals,
+                maximumFractionDigits: decimals,
+            });
+        }
+
+        function destroyChart(id) {
+            if (charts[id]) {
+                charts[id].destroy();
+                delete charts[id];
+            }
+        }
+
+        function showEmptyIn(wrapId, msg) {
+            const wrap = document.getElementById(wrapId);
+            if (!wrap) return;
+            wrap.innerHTML = `<div class="empty-state">${escapeHtml(msg)}</div>`;
+        }
+
+        function ensureCanvas(wrapId, canvasId) {
+            const wrap = document.getElementById(wrapId);
+            if (!wrap) return null;
+            let c = document.getElementById(canvasId);
+            if (!c) {
+                wrap.innerHTML = `<canvas id="${canvasId}"></canvas>`;
+                c = document.getElementById(canvasId);
+            }
+            return c;
+        }
+
+        function renderSummary() {
+            const s = lbData.summary;
+            document.getElementById('kpi-hours').textContent = `${fmtNum(s.total_compute_hours, 1)} h`;
+            document.getElementById('kpi-hours-sub').textContent =
+                `${fmtNum(s.total_researchers)} active researcher${s.total_researchers === 1 ? '' : 's'}`;
+
+            document.getElementById('kpi-jobs').textContent = fmtNum(s.total_jobs);
+            const extras = [];
+            if (s.anonymous_jobs > 0) extras.push(`${fmtNum(s.anonymous_jobs)} legacy untagged`);
+            if (s.excluded_test_jobs > 0 && !s.include_tests) extras.push(`${fmtNum(s.excluded_test_jobs)} E2E hidden`);
+            document.getElementById('kpi-jobs-sub').textContent = extras.length ? extras.join(' · ') : 'All compute submissions';
+
+            document.getElementById('kpi-stages').textContent = fmtNum(s.total_stages);
+            document.getElementById('kpi-stages-sub').textContent =
+                `${fmtNum(s.total_preemptions)} graceful preemption${s.total_preemptions === 1 ? '' : 's'} total`;
+
+            document.getElementById('kpi-commits').textContent = fmtNum(s.total_commits);
+            const botsTxt = lbData.code_contributors.bot_commits > 0 && !s.include_bots
+                ? `${fmtNum(lbData.code_contributors.bot_commits)} bot commits hidden`
+                : 'Live from deployed Git HEAD';
+            document.getElementById('kpi-commits-sub').textContent = botsTxt;
+
+            if (s.date_range && s.date_range.min && s.date_range.max) {
+                document.getElementById('hero-subtitle').textContent =
+                    `Live telemetry from ${s.date_range.min} to ${s.date_range.max} · Compute champions, code architects, crash stats & priority etiquette.`;
+            }
+            document.getElementById('generated-at-label').textContent = `Updated ${s.generated_at}`;
+        }
+
+        function setPodiumMetric(metric) {
+            podiumMetric = metric;
+            document.querySelectorAll('[data-podium-metric]').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.podiumMetric === metric);
+            });
+            renderPodium();
+        }
+
+        function renderPodium() {
+            const container = document.getElementById('podium-container');
+            const list = (lbData.podiums && lbData.podiums[podiumMetric]) || [];
+            if (!list.length) {
+                container.innerHTML = `<div class="empty-state">No compute data recorded yet for this metric. Run a job to claim #1!</div>`;
+                return;
+            }
+            const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
+            const formatMetric = (entry) => {
+                if (podiumMetric === 'hours') return `${fmtNum(entry.value, 1)} h`;
+                if (podiumMetric === 'jobs') return `${fmtNum(entry.value)} jobs`;
+                return `${fmtNum(entry.value)} stages`;
+            };
+            const formatSub = (entry) => {
+                if (podiumMetric === 'hours') return `${fmtNum(entry.total_jobs)} jobs · ${fmtNum(entry.total_stages)} stages`;
+                if (podiumMetric === 'jobs') return `${fmtNum(entry.wall_hours, 1)} h · ${fmtNum(entry.job_success_rate_pct, 1)}% OK`;
+                return `${fmtNum(entry.wall_hours, 1)} h · ${fmtNum(entry.total_jobs)} jobs`;
+            };
+
+            const html = list.map(entry => {
+                const aliasNote = entry.alias_count > 1
+                    ? `<div class="podium-alias" title="Normalized dynamically from ${entry.alias_count} local experiment labels">grouped from ${entry.alias_count} local labels</div>`
+                    : `<div class="podium-alias">&nbsp;</div>`;
+                return `
+                    <div class="podium-slot podium-slot-${entry.rank}">
+                        ${entry.rank === 1 ? '<div class="podium-crown">👑</div>' : ''}
+                        <div class="podium-avatar">${escapeHtml(getInitials(entry.username))}</div>
+                        <div class="podium-name" title="${escapeHtml(entry.username)}">${escapeHtml(entry.username)}</div>
+                        ${aliasNote}
+                        <div class="podium-pedestal">
+                            <div class="podium-medal">${medals[entry.rank] || '#' + entry.rank}</div>
+                            <div>
+                                <div class="podium-stat">${escapeHtml(formatMetric(entry))}</div>
+                                <div class="podium-meta">${escapeHtml(formatSub(entry))}</div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            container.innerHTML = `<div class="podium-stage">${html}</div>`;
+        }
+
+        function renderAwards() {
+            const section = document.getElementById('awards-section');
+            const grid = document.getElementById('awards-grid');
+            const awards = lbData.fun_awards || [];
+            if (!awards.length) {
+                section.classList.add('d-none');
+                return;
+            }
+            section.classList.remove('d-none');
+            grid.innerHTML = awards.map(a => `
+                <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                    <div class="award-card">
+                        <div class="award-icon">${escapeHtml(a.icon)}</div>
+                        <div class="min-w-0">
+                            <div class="award-title">${escapeHtml(a.title)}</div>
+                            <div class="award-winner text-truncate" title="${escapeHtml(a.winner)}">${escapeHtml(a.winner)}</div>
+                            <div class="award-stat">${escapeHtml(a.stat)}</div>
+                            <div class="award-sub">${escapeHtml(a.subtitle)}</div>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function chartBaseOptions() {
+            const tickColor = cssVar('--chart-tick') || '#64748b';
+            const gridColor = cssVar('--chart-grid') || 'rgba(148, 163, 184, 0.2)';
+            return {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        labels: {
+                            color: tickColor,
+                            font: { family: "'Inter', sans-serif", size: 12, weight: '500' },
+                            boxWidth: 12,
+                            usePointStyle: true,
+                        },
+                    },
+                    tooltip: {
+                        backgroundColor: 'rgba(15, 23, 42, 0.92)',
+                        titleColor: '#f8fafc',
+                        bodyColor: '#e2e8f0',
+                        borderColor: 'rgba(249, 115, 22, 0.45)',
+                        borderWidth: 1,
+                        padding: 10,
+                        cornerRadius: 8,
+                    },
+                },
+                scales: {
+                    x: {
+                        ticks: { color: tickColor, font: { family: "'Inter', sans-serif", size: 11 } },
+                        grid: { color: gridColor },
+                    },
+                    y: {
+                        ticks: { color: tickColor, font: { family: "'Inter', sans-serif", size: 11 } },
+                        grid: { color: gridColor },
+                    },
+                },
+            };
+        }
+
+        function renderContributorsChart() {
+            destroyChart('contributors');
+            const cc = lbData.code_contributors || {};
+            const list = (cc.contributors || []).slice(0, 10);
+            const badges = document.getElementById('contributors-badges');
+            if (!cc.available || !list.length) {
+                showEmptyIn('chart-contributors-wrap', 'Git repository history is unavailable in this environment.');
+                badges.innerHTML = '';
+                return;
+            }
+            const canvas = ensureCanvas('chart-contributors-wrap', 'chart-contributors');
+            const palette = ['#ea580c', '#0d9488', '#3b82f6', '#8b5cf6', '#ec4899', '#eab308', '#10b981', '#6366f1'];
+            const opts = chartBaseOptions();
+            opts.indexAxis = 'y';
+            opts.plugins.legend.display = false;
+            opts.scales.x.beginAtZero = true;
+            opts.plugins.tooltip.callbacks = {
+                label: (ctx) => {
+                    const item = list[ctx.dataIndex];
+                    return ` ${fmtNum(item.commits)} commits (${item.share_pct}%) · last ${item.last_commit}`;
+                },
+            };
+
+            charts.contributors = new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: list.map(c => c.is_bot ? `${c.name} 🤖` : c.name),
+                    datasets: [{
+                        label: 'Commits',
+                        data: list.map(c => c.commits),
+                        backgroundColor: list.map((_, i) => palette[i % palette.length]),
+                        borderRadius: 6,
+                        maxBarThickness: 28,
+                    }],
+                },
+                options: opts,
+            });
+
+            badges.innerHTML = list.slice(0, 5).map(c => `
+                <span class="badge rounded-pill text-bg-secondary bg-opacity-25 text-reset border" style="font-weight:500;">
+                    ${escapeHtml(c.name)}: <strong class="mono">${fmtNum(c.commits)}</strong> (${c.share_pct}%)
+                </span>
+            `).join('');
+        }
+
+        function renderCrashesChart() {
+            destroyChart('crashes');
+            const list = (lbData.hall_of_crashes || []).slice(0, 10);
+            const badges = document.getElementById('crashes-badges');
+            if (!list.length) {
+                showEmptyIn('chart-crashes-wrap', 'Zero crashes recorded — suspiciously clean code! 🎉');
+                badges.innerHTML = '';
+                return;
+            }
+            const canvas = ensureCanvas('chart-crashes-wrap', 'chart-crashes');
+            const opts = chartBaseOptions();
+            opts.indexAxis = 'y';
+            opts.scales.x.stacked = true;
+            opts.scales.y.stacked = true;
+            opts.scales.x.beginAtZero = true;
+            opts.plugins.tooltip.callbacks = {
+                afterBody: (items) => {
+                    if (!items.length) return '';
+                    const r = list[items[0].dataIndex];
+                    return [
+                        `Failure rate: ${r.job_failure_rate_pct}%`,
+                        `Failed stages: ${fmtNum(r.failed_stages)} · OOM kills: ${fmtNum(r.oom_kills)}`,
+                    ];
+                },
+            };
+
+            charts.crashes = new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: list.map(r => r.username),
+                    datasets: [
+                        {
+                            label: 'Failed Jobs',
+                            data: list.map(r => r.failed_jobs),
+                            backgroundColor: '#ef4444',
+                            borderRadius: 4,
+                            maxBarThickness: 24,
+                        },
+                        {
+                            label: 'Completed Jobs',
+                            data: list.map(r => r.completed_jobs),
+                            backgroundColor: '#10b981',
+                            borderRadius: 4,
+                            maxBarThickness: 24,
+                        },
+                    ],
+                },
+                options: opts,
+            });
+
+            badges.innerHTML = list.slice(0, 4).map(r => `
+                <span class="badge rounded-pill border" style="background:var(--danger-light);color:var(--danger);font-weight:600;">
+                    💥 ${escapeHtml(r.username)}: ${fmtNum(r.failed_jobs)} fails (${r.job_failure_rate_pct}%)
+                </span>
+            `).join('');
+        }
+
+        function renderMonthlyChart() {
+            destroyChart('monthly');
+            const monthly = (lbData.activity && lbData.activity.monthly) || [];
+            if (!monthly.length) {
+                showEmptyIn('chart-monthly-wrap', 'No timestamped job history yet.');
+                return;
+            }
+            const canvas = ensureCanvas('chart-monthly-wrap', 'chart-monthly');
+            const tickColor = cssVar('--chart-tick') || '#64748b';
+            const gridColor = cssVar('--chart-grid') || 'rgba(148, 163, 184, 0.2)';
+            const opts = chartBaseOptions();
+            opts.scales = {
+                x: {
+                    ticks: { color: tickColor, font: { family: "'Inter', sans-serif", size: 11 } },
+                    grid: { color: gridColor },
+                },
+                yHours: {
+                    type: 'linear',
+                    position: 'left',
+                    beginAtZero: true,
+                    title: { display: true, text: 'Compute Hours', color: tickColor, font: { size: 11, weight: '600' } },
+                    ticks: { color: tickColor, font: { size: 11 } },
+                    grid: { color: gridColor },
+                },
+                yJobs: {
+                    type: 'linear',
+                    position: 'right',
+                    beginAtZero: true,
+                    title: { display: true, text: 'Jobs Submitted', color: tickColor, font: { size: 11, weight: '600' } },
+                    ticks: { color: tickColor, font: { size: 11 } },
+                    grid: { drawOnChartArea: false },
+                },
+            };
+
+            charts.monthly = new Chart(canvas, {
+                data: {
+                    labels: monthly.map(m => m.label),
+                    datasets: [
+                        {
+                            type: 'bar',
+                            label: 'Compute Hours',
+                            data: monthly.map(m => m.wall_hours),
+                            yAxisID: 'yHours',
+                            backgroundColor: 'rgba(234, 88, 12, 0.78)',
+                            borderRadius: 6,
+                            maxBarThickness: 38,
+                        },
+                        {
+                            type: 'line',
+                            label: 'Jobs Submitted',
+                            data: monthly.map(m => m.jobs),
+                            yAxisID: 'yJobs',
+                            borderColor: '#0d9488',
+                            backgroundColor: 'rgba(13, 148, 136, 0.18)',
+                            borderWidth: 2.5,
+                            tension: 0.3,
+                            pointRadius: 4,
+                            pointHoverRadius: 6,
+                        },
+                    ],
+                },
+                options: opts,
+            });
+        }
+
+        function setRhythmMode(mode) {
+            rhythmMode = mode;
+            document.querySelectorAll('[data-rhythm]').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.rhythm === mode);
+            });
+            renderRhythmChart();
+        }
+
+        function renderRhythmChart() {
+            destroyChart('rhythm');
+            const series = (lbData.activity && lbData.activity[rhythmMode]) || [];
+            if (!series.length || series.every(x => x.jobs === 0)) {
+                showEmptyIn('chart-rhythm-wrap', 'No activity timestamps available yet.');
+                return;
+            }
+            const canvas = ensureCanvas('chart-rhythm-wrap', 'chart-rhythm');
+            const maxJobs = Math.max(...series.map(x => x.jobs), 1);
+            const opts = chartBaseOptions();
+            opts.plugins.legend.display = false;
+            opts.scales.y.beginAtZero = true;
+            opts.plugins.tooltip.callbacks = {
+                label: (ctx) => {
+                    const item = series[ctx.dataIndex];
+                    if (rhythmMode === 'weekday') {
+                        return ` ${fmtNum(item.jobs)} jobs · ${fmtNum(item.wall_hours, 1)} h`;
+                    }
+                    return ` ${fmtNum(item.jobs)} jobs submitted at ${item.label} UTC`;
+                },
+            };
+
+            charts.rhythm = new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: series.map(x => x.label),
+                    datasets: [{
+                        label: 'Jobs',
+                        data: series.map(x => x.jobs),
+                        backgroundColor: series.map(x =>
+                            x.jobs === maxJobs ? '#ea580c' : 'rgba(59, 130, 246, 0.72)'
+                        ),
+                        borderRadius: 6,
+                    }],
+                },
+                options: opts,
+            });
+        }
+
+        function setPriorityScope(scope) {
+            priorityScope = scope;
+            document.querySelectorAll('[data-prio-scope]').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.prioScope === scope);
+            });
+            renderPrioritiesCharts();
+        }
+
+        function renderPrioritiesCharts() {
+            destroyChart('priorities');
+            destroyChart('avgPrio');
+            const raw = (lbData.priority_stats && lbData.priority_stats.by_researcher) || [];
+            const isStages = priorityScope === 'stages';
+            const list = raw
+                .filter(r => (isStages ? r.total_stages : r.total_jobs) > 0)
+                .sort((a, b) => (isStages ? b.total_stages - a.total_stages : b.total_jobs - a.total_jobs))
+                .slice(0, 12);
+
+            if (!list.length) {
+                showEmptyIn('chart-priorities-wrap', `No ${isStages ? 'DAG stage' : 'job'} priority records yet.`);
+                showEmptyIn('chart-avg-prio-wrap', 'No priority score data yet.');
+                return;
+            }
+
+            const prioKey = isStages ? 'stage_priorities' : 'priorities';
+            const scoreKey = isStages ? 'stage_avg_priority_score' : 'avg_priority_score';
+
+            // 1. Stacked Priority Distribution
+            const c1 = ensureCanvas('chart-priorities-wrap', 'chart-priorities');
+            const opts1 = chartBaseOptions();
+            opts1.scales.x.stacked = true;
+            opts1.scales.y.stacked = true;
+            opts1.scales.y.beginAtZero = true;
+
+            charts.priorities = new Chart(c1, {
+                type: 'bar',
+                data: {
+                    labels: list.map(r => r.username),
+                    datasets: [
+                        { label: 'extra_low (0)', data: list.map(r => r[prioKey].extra_low || 0), backgroundColor: '#0d9488', borderRadius: 2 },
+                        { label: 'low (1)', data: list.map(r => r[prioKey].low || 0), backgroundColor: '#3b82f6', borderRadius: 2 },
+                        { label: 'normal (2)', data: list.map(r => r[prioKey].normal || 0), backgroundColor: '#f59e0b', borderRadius: 2 },
+                        { label: 'high (3)', data: list.map(r => r[prioKey].high || 0), backgroundColor: '#ef4444', borderRadius: 2 },
+                    ],
+                },
+                options: opts1,
+            });
+
+            // 2. Average Priority Score per Researcher (sorted by score desc)
+            const scored = [...list]
+                .filter(r => r[scoreKey] !== null && r[scoreKey] !== undefined)
+                .sort((a, b) => b[scoreKey] - a[scoreKey]);
+
+            const c2 = ensureCanvas('chart-avg-prio-wrap', 'chart-avg-prio');
+            const opts2 = chartBaseOptions();
+            opts2.indexAxis = 'y';
+            opts2.plugins.legend.display = false;
+            opts2.scales.x.min = 0;
+            opts2.scales.x.max = 3;
+            opts2.scales.x.ticks.stepSize = 1;
+            opts2.scales.x.ticks.callback = (v) => ({ 0: '0 (extra_low)', 1: '1 (low)', 2: '2 (normal)', 3: '3 (high)' }[v] || v);
+            opts2.plugins.tooltip.callbacks = {
+                label: (ctx) => {
+                    const r = scored[ctx.dataIndex];
+                    return ` Avg score: ${Number(r[scoreKey]).toFixed(2)} / 3.00 (${r.avg_priority_label})`;
+                },
+            };
+
+            // Reference vertical line at x = 2.0 (normal default)
+            const normalRefPlugin = {
+                id: 'normalRefLine',
+                afterDatasetsDraw(chart) {
+                    const { ctx, chartArea, scales } = chart;
+                    if (!scales.x) return;
+                    const xPos = scales.x.getPixelForValue(2.0);
+                    ctx.save();
+                    ctx.strokeStyle = cssVar('--text-muted') || '#94a3b8';
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([5, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(xPos, chartArea.top);
+                    ctx.lineTo(xPos, chartArea.bottom);
+                    ctx.stroke();
+                    ctx.restore();
+                },
+            };
+
+            charts.avgPrio = new Chart(c2, {
+                type: 'bar',
+                data: {
+                    labels: scored.map(r => r.username),
+                    datasets: [{
+                        label: 'Avg Priority',
+                        data: scored.map(r => r[scoreKey]),
+                        backgroundColor: scored.map(r => {
+                            const s = r[scoreKey];
+                            if (s > 2.05) return '#ef4444';
+                            if (s < 1.95) return '#0d9488';
+                            return '#f59e0b';
+                        }),
+                        borderRadius: 6,
+                        maxBarThickness: 24,
+                    }],
+                },
+                options: opts2,
+                plugins: [normalRefPlugin],
+            });
+        }
+
+        function sortTable(key) {
+            if (tableSortKey === key) {
+                tableSortAsc = !tableSortAsc;
+            } else {
+                tableSortKey = key;
+                tableSortAsc = (key === 'username');
+            }
+            renderTable();
+        }
+
+        function renderTable() {
+            const tbody = document.getElementById('scorecard-tbody');
+            const rows = [...(lbData.researchers || [])];
+            if (!rows.length) {
+                tbody.innerHTML = `<tr><td colspan="10" class="empty-state">No researcher records available yet.</td></tr>`;
+                return;
+            }
+            rows.sort((a, b) => {
+                const va = a[tableSortKey];
+                const vb = b[tableSortKey];
+                if (typeof va === 'string' || typeof vb === 'string') {
+                    const cmp = String(va || '').localeCompare(String(vb || ''));
+                    return tableSortAsc ? cmp : -cmp;
+                }
+                const na = Number(va ?? -1);
+                const nb = Number(vb ?? -1);
+                return tableSortAsc ? na - nb : nb - na;
+            });
+
+            tbody.innerHTML = rows.map(r => {
+                const aliasBadge = r.alias_count > 1
+                    ? ` <span class="badge rounded-pill text-bg-secondary bg-opacity-25 text-reset" title="Grouped from ${r.alias_count} local experiment labels">${r.alias_count} labels</span>`
+                    : '';
+                let prioCls = 'prio-normal';
+                if (r.avg_priority_score !== null) {
+                    if (r.avg_priority_score > 2.05) prioCls = 'prio-high';
+                    else if (r.avg_priority_score < 1.4) prioCls = 'prio-extra';
+                    else if (r.avg_priority_score < 1.95) prioCls = 'prio-low';
+                }
+                const prioTxt = r.avg_priority_score !== null ? Number(r.avg_priority_score).toFixed(2) : '—';
+                return `
+                    <tr>
+                        <td><strong>${escapeHtml(r.username)}</strong>${aliasBadge}</td>
+                        <td class="text-end mono fw-semibold">${fmtNum(r.wall_hours, 1)}</td>
+                        <td class="text-end mono">${fmtNum(r.total_jobs)}</td>
+                        <td class="text-end mono">${fmtNum(r.job_success_rate_pct, 1)}%</td>
+                        <td class="text-end mono text-danger">${fmtNum(r.failed_jobs)}</td>
+                        <td class="text-end mono">${fmtNum(r.failed_stages)}</td>
+                        <td class="text-end mono">${fmtNum(r.oom_kills)}</td>
+                        <td class="text-end"><span class="prio-badge ${prioCls}" title="${escapeHtml(r.avg_priority_label)}">${prioTxt}</span></td>
+                        <td class="text-end mono">${fmtNum(r.preempt_count)}</td>
+                        <td class="text-end mono small text-muted">${fmtNum(r.local_jobs)} / ${fmtNum(r.gitops_jobs)}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function renderAllCharts() {
+            if (typeof Chart === 'undefined') {
+                ['chart-contributors-wrap', 'chart-crashes-wrap', 'chart-monthly-wrap',
+                 'chart-rhythm-wrap', 'chart-priorities-wrap', 'chart-avg-prio-wrap'].forEach(id => {
+                    showEmptyIn(id, 'Chart.js failed to load (offline mode). Full numbers remain visible in the scorecard table below.');
+                });
+                return;
+            }
+            renderContributorsChart();
+            renderCrashesChart();
+            renderMonthlyChart();
+            renderRhythmChart();
+            renderPrioritiesCharts();
+        }
+
+        async function loadLeaderboard() {
+            const loading = document.getElementById('lb-loading');
+            const errBox = document.getElementById('lb-error');
+            const content = document.getElementById('lb-content');
+            const includeTests = document.getElementById('toggle-tests').checked ? '1' : '0';
+            const includeBots = document.getElementById('toggle-bots').checked ? '1' : '0';
+
+            errBox.classList.add('d-none');
+            if (!lbData) loading.classList.remove('d-none');
+
+            try {
+                const resp = await fetch(`/api/leaderboard?include_tests=${includeTests}&include_bots=${includeBots}`, {
+                    credentials: 'same-origin',
+                });
+                if (!resp.ok) {
+                    const txt = await resp.text();
+                    throw new Error(`HTTP ${resp.status}: ${txt}`);
+                }
+                lbData = await resp.json();
+                loading.classList.add('d-none');
+                content.classList.remove('d-none');
+                renderSummary();
+                renderPodium();
+                renderAwards();
+                renderAllCharts();
+                renderTable();
+            } catch (err) {
+                loading.classList.add('d-none');
+                errBox.textContent = `Could not load leaderboard data: ${err.message}`;
+                errBox.classList.remove('d-none');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            updateThemeIcon();
+            document.getElementById('toggle-tests').addEventListener('change', loadLeaderboard);
+            document.getElementById('toggle-bots').addEventListener('change', loadLeaderboard);
+            loadLeaderboard();
+        });
+    </script>
+</body>
+</html>

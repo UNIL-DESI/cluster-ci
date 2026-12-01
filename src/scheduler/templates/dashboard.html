@@ -330,6 +330,28 @@
             border-color: var(--primary) !important;
         }
 
+        .btn-leaderboard-nav {
+            background: var(--primary-light) !important;
+            border: 1px solid var(--primary-border) !important;
+            color: var(--primary) !important;
+            border-radius: 999px !important;
+            padding: 0.32rem 0.85rem !important;
+            font-size: 0.85rem !important;
+            font-weight: 600 !important;
+            transition: all 0.18s ease !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            gap: 6px !important;
+            text-decoration: none !important;
+        }
+        .btn-leaderboard-nav:hover {
+            background: var(--primary) !important;
+            color: #ffffff !important;
+            border-color: var(--primary) !important;
+            transform: translateY(-1px);
+            box-shadow: var(--shadow-sm);
+        }
+
         .breadcrumb-premium {
             background-color: var(--bg-card) !important;
             border: 1px solid var(--border-color);
@@ -1213,6 +1235,9 @@
         <div class="container">
             <div class="d-flex align-items-center">
                 <a class="navbar-brand mb-0" href="/"><i class="bi bi-cpu-fill me-2"></i>Cluster-CI</a>
+                <a href="/leaderboard" class="btn btn-sm btn-leaderboard-nav ms-3" title="Cluster Hall of Fame & Fun Stats">
+                    <span>🏆</span><span>Leaderboard</span>
+                </a>
             </div>
             <div class="d-flex align-items-center">
                 <button id="theme-toggle-btn" class="btn btn-sm me-3" onclick="toggleTheme()" title="Toggle theme">

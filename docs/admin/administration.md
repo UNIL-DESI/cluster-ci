@@ -41,7 +41,7 @@ This enables the unprivileged cluster agent user to restart the 4 core services 
 ### Architecture of the 4 Real Systemd Services
 Cluster-CI infrastructure is decoupled into 4 dedicated systemd units:
 
-1. **`cluster-scheduler.service`**: Hosts the Flask/FastAPI REST API on the Headnode (`src/scheduler/headnode_service.py`), handling job submissions, health checks, log queries, and the Web Dashboard.
+1. **`cluster-scheduler.service`**: Hosts the Flask REST API on the Headnode (`src/scheduler/headnode_service.py`), handling job submissions, health checks, log queries, and the Web Dashboard.
 2. **`cluster-scheduler-loop.service`**: Runs the decoupled, autonomous scheduling and preemption evaluation engine (`src/scheduler/scheduler_loop.py`), ranking jobs every 5 seconds.
 3. **`cluster-runner-manager.service`**: Manages ephemeral GitHub Actions self-hosted runners (`src/scheduler/runner_manager.py`), auto-healing hung or cancelled slots.
 4. **`cluster-worker.service`**: The worker execution daemon (`src/scheduler/worker_agent.py`), deployed on dedicated compute nodes (`HEC45801`, `HEC45803`) and in dual-mode on the Headnode (`isipol09`).
@@ -271,4 +271,23 @@ The garbage collector operates in 5 progressive tiers, stopping immediately once
 | **Tier 3** | **Inactive Shared DVC Cache (LRU)** | Purges local DVC cache files for the oldest inactive repositories by LRU (Least Recently Used). |
 | **Tier 4** | **Unused Docker Images (LRU)** | Removes unreferenced Docker images sorted by LRU. Images referenced by any existing container (running or stopped) are strictly protected. |
 | **Tier 5** | **Inactive Workspaces (LRU)** | Completely deletes inactive repository checkouts under `repositories/` in oldest LRU order as a last resort. |
+
+---
+
+## 11. Shared Lab Governance & Co-Administration Protocol
+
+To guarantee high operational availability, fair compute sharing, and operational continuity across the AAIL research lab, cluster administration operates under a complementary co-administration protocol between **Henri Jamet** and **Johannes David** (under the faculty delegation of **Prof. Yash Raj Shrestha**):
+
+* **Henri Jamet (Platform Architecture & User Operations)**:
+    * **User Onboarding & Support**: Single Point of Contact (SPOC) for user onboarding, GitHub organization access (`UNIL-DESI`), repository provisioning, and daily troubleshooting via the **DESI - Compute & Clusters** Microsoft Teams channel.
+    * **Orchestrator & Scheduling Governance**: Maintains scheduler algorithms (`scheduling_order.py`, `scheduler_loop.py`), the 4-level priority and preemption engine (`extra_low`, `low`, `normal`, `high`), and zero-disruption deployments (`cluster-update --hot`).
+* **Johannes David (System Infrastructure & Hardware Co-Administration)**:
+    * **Physical Infrastructure Co-Administration**: Full administrative and root access across cluster compute nodes (`isipol09`, `HEC45801`, `HEC45803`).
+    * **NVIDIA CDI & Driver Persistence**: Maintenance of the NVIDIA Container Device Interface (CDI) configuration and host driver services (`nvidia-cdi-refresh.service`).
+    * **Local Data Isolation**: Supervision of `--local` execution and local mount isolation for confidential datasets.
+    * **Operational Continuity**: Mutual failover administration for cluster upgrades (`cluster-update --hot` / `--queue` / `--force`).
+
+### Access Lifecycle for External Collaborators
+* External research collaborators are granted cluster access on a renewable 6-month cycle, extended upon request via the **DESI - Compute & Clusters** Teams channel or email (`henri.jamet@unil.ch`).
+
 

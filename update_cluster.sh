@@ -263,9 +263,9 @@ fi
 # 2. Soumission Job 2 (test de non-régression classique séquentiel) après la fin du Job 1
 # pour éviter l'auto-annulation branch:replace_pending sur la même branche.
 echo "🚀 Running Job 2 (Classic Sequential Non-Regression)..."
-curl -s -X POST "http://$HEADNODE_IP:5000/submit_job" \
+printf 'header = "Authorization: Bearer %s"\n' "$CLUSTER_TOKEN" | curl -s -X POST "http://$HEADNODE_IP:5000/submit_job" \
+    -K - \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $CLUSTER_TOKEN" \
     -d "{\"repo\": \"$TARGET_REPO_VAL\", \"branch\": \"$TARGET_BRANCH_VAL\", \"ram_required_gb\": 4.0, \"max_runtime_hours\": 1, \"parallel_mode\": 0}" || true
 
 echo ""

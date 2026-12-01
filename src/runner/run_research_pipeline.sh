@@ -130,6 +130,8 @@ if [ -n "$GITHUB_PAT" ]; then
 elif [ -z "$GH_TOKEN" ]; then
     GH_TOKEN="$CLI_GH_TOKEN"
 fi
+export GH_TOKEN
+export CLUSTER_TOKEN="${CLUSTER_TOKEN:-}"
 JOB_ID=${JOB_ID:-"manual-$(date +%s)"}
 
 # Robust Container Naming & Labeling (isolated per runner in parallel mode)
@@ -199,12 +201,10 @@ if [ "$CLUSTER_CI_MODE" != "executor" ]; then
 
     set +e
     SUBMIT_ARGS=("$TARGET_REPO" "$TARGET_BRANCH" "--repo-dir" "$CALLER_WORKSPACE_DIR")
-    if [ -n "$GH_TOKEN" ]; then
-        SUBMIT_ARGS+=("--gh-token" "$GH_TOKEN")
-    fi
     if [ -n "$COMMIT_PRIORITY" ]; then
         SUBMIT_ARGS+=("--priority" "$COMMIT_PRIORITY")
     fi
+    # GH_TOKEN and CLUSTER_TOKEN are inherited via exported environment (never CLI args).
     python3 -u "$BASE_DIR/src/scheduler/submit_job.py" "${SUBMIT_ARGS[@]}" 2>&1 | stdbuf -oL -eL tee "$LOG_FILE"
     SUBMIT_RET=${PIPESTATUS[0]}
     set -e
@@ -261,11 +261,13 @@ cd "$BASE_DIR/repositories/$(dirname "$TARGET_REPO")"
 # Extract just the final repo name for the folder (e.g., llm-as-recommender)
 REPO_BASENAME=$(basename "$TARGET_REPO")
 
-if [ -n "$GH_TOKEN" ]; then
-    # Silent https authentication for GitHub Actions
-    REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git"
-else
-    REPO_URL="https://github.com/${TARGET_REPO}.git"
+REPO_URL="https://github.com/${TARGET_REPO}.git"
+if [ -n "$GH_TOKEN" ] && [ "$IS_LOCAL" != "1" ]; then
+    # Silent https authentication via GIT_ASKPASS (never puts token in argv or .git/config)
+    export CLUSTER_CI_GIT_TOKEN="$GH_TOKEN"
+    export GIT_ASKPASS="$BASE_DIR/src/runner/git_askpass.sh"
+    export GIT_TERMINAL_PROMPT=0
+    chmod +x "$GIT_ASKPASS" 2>/dev/null || true
 fi
 
 # 1.5 JIT Garbage Collection & Metadata update
@@ -332,8 +334,9 @@ if [ "$IS_LOCAL" = "1" ]; then
             LOCAL_SOURCE_ARCHIVE=$(mktemp /tmp/cluster-ci-src-XXXXXX.tar.gz)
             log_info "[LOCAL MODE] Downloading code archive from $HEADNODE_URL/api/jobs/$JOB_ID/download_code..."
             if [ -n "$CLUSTER_TOKEN" ]; then
+                printf 'header = "Authorization: Bearer %s"\n' "$CLUSTER_TOKEN" | \
                 curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
-                     -H "Authorization: Bearer $CLUSTER_TOKEN" \
+                     -K - \
                      "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
             else
                 curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
@@ -354,8 +357,9 @@ if [ "$IS_LOCAL" = "1" ]; then
         LOCAL_SOURCE_ARCHIVE=$(mktemp /tmp/cluster-ci-src-XXXXXX.tar.gz)
         log_info "[LOCAL MODE] Downloading code archive from $HEADNODE_URL/api/jobs/$JOB_ID/download_code..."
         if [ -n "$CLUSTER_TOKEN" ]; then
+            printf 'header = "Authorization: Bearer %s"\n' "$CLUSTER_TOKEN" | \
             curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
-                 -H "Authorization: Bearer $CLUSTER_TOKEN" \
+                 -K - \
                  "$HEADNODE_URL/api/jobs/$JOB_ID/download_code" -o "$LOCAL_SOURCE_ARCHIVE"
         else
             curl -s -f --connect-timeout 30 --speed-limit 10240 --speed-time 180 \
@@ -388,7 +392,7 @@ else
             rm -rf "$REPO_BASENAME"
         fi
         log_info "[Step 2.1/3] First repository fetch. Cloning in progress..."
-        git clone "$REPO_URL" "$REPO_BASENAME"
+        git -c credential.helper= clone "$REPO_URL" "$REPO_BASENAME"
     else
         log_info "[Step 2.1/3] Existing repository found. Updating..."
     fi
@@ -399,7 +403,7 @@ else
         exit 1
     fi
 
-    # Force remote URL in case it changed (ephemeral token)
+    # Normalize remote URL to token-free HTTPS (auth is provided via GIT_ASKPASS env)
     git remote set-url origin "$REPO_URL"
 
     # Force fetching latest references (explicitly specify branch mapping to origin/branch
@@ -407,8 +411,8 @@ else
     if [ "$TARGET_BRANCH" = "cluster-run" ]; then
         log_info "Triggered by tag 'cluster-run'. Fetching tag reference and origin branches..."
         for i in {1..5}; do
-            if git fetch origin "+refs/tags/cluster-run:refs/tags/cluster-run"; then
-                git fetch origin "+refs/heads/*:refs/remotes/origin/*" --quiet || true
+            if git -c credential.helper= fetch origin "+refs/tags/cluster-run:refs/tags/cluster-run"; then
+                git -c credential.helper= fetch origin "+refs/heads/*:refs/remotes/origin/*" --quiet || true
                 break
             fi
             log_warn "Failed to fetch tag cluster-run (attempt $i/5). Retrying in 5 seconds..."
@@ -446,7 +450,7 @@ else
     else
         log_info "Synchronizing remote reference origin/$TARGET_BRANCH..."
         for i in {1..5}; do
-            if git fetch origin "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"; then
+            if git -c credential.helper= fetch origin "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"; then
                 break
             fi
             log_warn "Failed to fetch origin/$TARGET_BRANCH (attempt $i/5). Retrying in 5 seconds..."
@@ -654,6 +658,13 @@ if [ -z "$ollama_cache" ]; then
     fi
 fi
 
+DOCKER_GIT_AUTH_FLAGS=()
+if [ "$IS_LOCAL" != "1" ] && [ -n "$GH_TOKEN" ]; then
+    export GH_TOKEN
+    export CLUSTER_CI_GIT_TOKEN="$GH_TOKEN"
+    DOCKER_GIT_AUTH_FLAGS=(-e GH_TOKEN -e CLUSTER_CI_GIT_TOKEN -e GIT_ASKPASS=/cluster-ci/src/runner/git_askpass.sh -e GIT_TERMINAL_PROMPT=0)
+fi
+
 docker run -d \
     --init \
     $PLATFORM_FLAG \
@@ -680,7 +691,8 @@ docker run -d \
     $ENV_FILE_FLAG \
     -e HEADNODE_URL="$HEADNODE_URL" \
     -e JOB_ID="$JOB_ID" \
-    -e CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+    -e CLUSTER_TOKEN \
+    "${DOCKER_GIT_AUTH_FLAGS[@]}" \
     -e CLUSTER_CI_MODE=executor \
     -e IS_LOCAL="$IS_LOCAL" \
     -e DVC_NO_ANALYTICS="${DVC_NO_ANALYTICS:-}" \
@@ -754,7 +766,7 @@ function docker_exec() {
 docker exec \
         -e HEADNODE_URL="$HEADNODE_URL" \
         -e JOB_ID="$JOB_ID" \
-        -e CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+        -e CLUSTER_TOKEN \
         -e CLUSTER_CI_MODE=executor \
         -e IS_LOCAL="$IS_LOCAL" \
         -e DVC_NO_ANALYTICS="${DVC_NO_ANALYTICS:-}" \
@@ -871,6 +883,7 @@ if [ "$CLUSTER_CI_PARALLEL_MODE" = "1" ]; then
     log_info "=========================================================================="
 
     set +e
+    # CLUSTER_TOKEN is inherited from exported environment (never CLI argv).
     PYTHONPATH="${BASE_DIR}:${PYTHONPATH}" python3 -u "$BASE_DIR/src/runner/branch_executor.py" \
         --headnode-url "$HEADNODE_URL" \
         --job-id "${CLUSTER_CI_JOB_ID:-$JOB_ID}" \
@@ -881,7 +894,6 @@ if [ "$CLUSTER_CI_PARALLEL_MODE" = "1" ]; then
         --target-branch "$TARGET_BRANCH" \
         --current-container "${MAIN_CONTAINER_NAME}" \
         --current-image "${DOCKER_IMAGE}" \
-        --cluster-token "$CLUSTER_TOKEN" \
         --ram-limit "${RAM_LIMIT:-10}" \
         --vram-limit "${VRAM_LIMIT:-0}"
     EXEC_RET=$?
