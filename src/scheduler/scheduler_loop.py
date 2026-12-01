@@ -917,7 +917,8 @@ def handle_next_node(req):
         failure_reason = req.get("failure_reason")
         cas_transfers = req.get("cas_transfers")
 
-        # Vérifier si ce nœud est en cours de préemption
+        # Vérifier si ce nœud est déjà terminé ou en cours de préemption
+        is_node_already_done = False
         is_node_preempting = False
         already_requeued_preempted = False
         node_preempted_by = None
@@ -925,7 +926,9 @@ def handle_next_node(req):
             cursor = conn.cursor()
             cursor.execute("SELECT status, preempted_by, preempt_count FROM job_nodes WHERE job_id = ? AND node_name = ?", (job_id, node_name))
             nr = cursor.fetchone()
-            if nr and nr[0] == "preempting":
+            if nr and nr[0] in ("done", "skipped"):
+                is_node_already_done = True
+            elif nr and nr[0] == "preempting":
                 is_node_preempting = True
                 node_preempted_by = nr[1]
             elif nr and (nr[1] is not None or (nr[2] or 0) > 0) and (exit_code in (137, -15, None) or failure_reason in ("JobPreempted", "Cancelled") or status == "preempted"):
@@ -934,7 +937,12 @@ def handle_next_node(req):
                     already_requeued_preempted = True
                 node_preempted_by = nr[1]
 
-        if is_node_preempting:
+        if is_node_already_done:
+            logger.info(
+                "⏭️ Ignoring stale %s report for already-%s node '%s' (job %s, runner %s)",
+                status, nr[0], node_name, job_id, runner_id,
+            )
+        elif is_node_preempting:
             # A completed stage is not yet a physically stopped runner. Keep
             # its reservation until the worker's stop acknowledgement arrives.
             with get_db_conn() as conn:
@@ -943,7 +951,7 @@ def handle_next_node(req):
                 conn.commit()
             return {'action': 'yield'}
 
-        if status == "done":
+        if not is_node_already_done and status == "done":
             # Le succès prévaut toujours !
             mark_node_status(job_id, node_name, "done", duration_s=duration_s, exit_code=0, cas_transfers=cas_transfers, worker_id=worker_id, runner_id=runner_id)
             outputs_to_record = req.get("outputs") or req.get("out_paths")
@@ -953,7 +961,7 @@ def handle_next_node(req):
                         record_node_outputs(conn, job_id, node_name, worker_id, outputs_to_record)
                 except Exception as e:
                     logger.debug(f"Failed to record node outputs in artifact registry: {e}")
-        elif is_node_preempting or status == "preempted" or failure_reason == "JobPreempted":
+        elif not is_node_already_done and (is_node_preempting or status == "preempted" or failure_reason == "JobPreempted"):
             # Interception préemption : requeue en 'ready', preempt_count + 1, pas de retry, pas d'OOM
             if not already_requeued_preempted:
                 with get_db_conn() as conn:
@@ -972,7 +980,7 @@ def handle_next_node(req):
                 )
             # Machine libérée pour le job prioritaire : ordonner au runner de céder la machine
             return {"action": "yield"}
-        elif status == "failed":
+        elif not is_node_already_done and status == "failed":
             if not error_message and exit_code == 137:
                 error_message = f"OOMKilled: Stage '{node_name}' exceeded allocated memory and was killed by system OOM Killer (Exit code 137)"
             elif exit_code == 137 and "OOMKilled" not in (error_message or ""):
@@ -1006,7 +1014,7 @@ def handle_next_node(req):
                         f.write(f"\n[CLUSTER-CI ERROR] Node '{node_name}' failed: {error_message}\n")
                 except Exception as e:
                     logger.debug(f"Could not append node error to job log: {e}")
-        elif status == "missing_deps":
+        elif not is_node_already_done and status == "missing_deps":
             res = handle_missing_deps(job_id, node_name, missing_paths)
             if not res.get("success"):
                 err = f"Missing deps could not be recovered: {missing_paths}"

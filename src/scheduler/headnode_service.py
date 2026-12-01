@@ -779,23 +779,60 @@ def register_worker():
             cpus, ram_gb, vram_per_gpu, unified_memory, arch, disk_free_gb, role, prio, docker_images
         ))
         
-        # If a worker re-registers (is_startup=True), it means it restarted and lost any running jobs.
-        # We only fail 'running' jobs. Jobs that were merely 'assigned' are safely reverted to 'pending'
-        # so they can be rescheduled without falsely reporting a worker crash during assignment.
+        # If a worker re-registers (is_startup=True), it restarted. During a zero-disruption
+        # hot-reload (`cluster-update --hot`), the worker re-adopts live executors BEFORE its
+        # first heartbeat and reports them in `active_runners`. Never fail or requeue those
+        # surviving runners/jobs, or the scheduler will spawn duplicate attempts!
         is_startup = data.get('is_startup', False)
         if is_startup:
-            cursor.execute('''
-                UPDATE jobs
-                SET status = 'failed', exit_code = COALESCE(exit_code, -98)
-                WHERE worker_id = ? AND status = 'running' AND (parallel_mode = 0 OR parallel_mode IS NULL)
-            ''', (worker_id,))
+            adopted_runners = data.get('active_runners') or []
+            adopted_runner_ids = sorted({
+                str(r.get('runner_id'))
+                for r in adopted_runners
+                if isinstance(r, dict) and r.get('runner_id')
+            })
+            adopted_job_ids = sorted({
+                str(r.get('job_id'))
+                for r in adopted_runners
+                if isinstance(r, dict) and r.get('job_id')
+            })
+            if adopted_runner_ids or adopted_job_ids:
+                app.logger.info(
+                    f"🔄 [HOT-RELOAD] Worker {hostname} ({worker_id}) re-registered with "
+                    f"{len(adopted_runner_ids)} surviving runner(s) / {len(adopted_job_ids)} job(s); preserving live DB state."
+                )
 
-            cursor.execute('''
-                UPDATE job_nodes
-                SET status = 'ready', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
-                WHERE worker_id = ? AND status IN ('running', 'preempting')
-                AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('pending', 'assigned', 'running'))
-            ''', (worker_id,))
+            if adopted_job_ids:
+                job_ph = ",".join(["?"] * len(adopted_job_ids))
+                cursor.execute(f'''
+                    UPDATE jobs
+                    SET status = 'failed', exit_code = COALESCE(exit_code, -98)
+                    WHERE worker_id = ? AND status = 'running' AND (parallel_mode = 0 OR parallel_mode IS NULL)
+                    AND job_id NOT IN ({job_ph})
+                ''', (worker_id, *adopted_job_ids))
+            else:
+                cursor.execute('''
+                    UPDATE jobs
+                    SET status = 'failed', exit_code = COALESCE(exit_code, -98)
+                    WHERE worker_id = ? AND status = 'running' AND (parallel_mode = 0 OR parallel_mode IS NULL)
+                ''', (worker_id,))
+
+            if adopted_runner_ids:
+                run_ph = ",".join(["?"] * len(adopted_runner_ids))
+                cursor.execute(f'''
+                    UPDATE job_nodes
+                    SET status = 'ready', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
+                    WHERE worker_id = ? AND status IN ('running', 'preempting')
+                    AND (runner_id IS NULL OR runner_id NOT IN ({run_ph}))
+                    AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('pending', 'assigned', 'running'))
+                ''', (worker_id, *adopted_runner_ids))
+            else:
+                cursor.execute('''
+                    UPDATE job_nodes
+                    SET status = 'ready', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
+                    WHERE worker_id = ? AND status IN ('running', 'preempting')
+                    AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('pending', 'assigned', 'running'))
+                ''', (worker_id,))
 
             cursor.execute('''
                 UPDATE job_nodes
@@ -804,14 +841,29 @@ def register_worker():
                 AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('failed', 'completed'))
             ''')
 
-            cursor.execute('''
-                UPDATE jobs
-                SET status = 'pending', worker_id = NULL,
-                    home_worker = CASE WHEN home_worker = ? THEN NULL ELSE home_worker END,
-                    active_workers = CASE WHEN home_worker = ? THEN '[]' ELSE active_workers END
-                WHERE worker_id = ? AND status = 'assigned'
-            ''', (worker_id, worker_id, worker_id))
-            cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ?', (worker_id,))
+            if adopted_job_ids:
+                job_ph = ",".join(["?"] * len(adopted_job_ids))
+                cursor.execute(f'''
+                    UPDATE jobs
+                    SET status = 'pending', worker_id = NULL,
+                        home_worker = CASE WHEN home_worker = ? THEN NULL ELSE home_worker END,
+                        active_workers = CASE WHEN home_worker = ? THEN '[]' ELSE active_workers END
+                    WHERE worker_id = ? AND status = 'assigned'
+                    AND job_id NOT IN ({job_ph})
+                ''', (worker_id, worker_id, worker_id, *adopted_job_ids))
+                cursor.execute(f'''
+                    UPDATE workers SET assigned_job_id = NULL
+                    WHERE worker_id = ? AND (assigned_job_id IS NULL OR assigned_job_id NOT IN ({job_ph}))
+                ''', (worker_id, *adopted_job_ids))
+            else:
+                cursor.execute('''
+                    UPDATE jobs
+                    SET status = 'pending', worker_id = NULL,
+                        home_worker = CASE WHEN home_worker = ? THEN NULL ELSE home_worker END,
+                        active_workers = CASE WHEN home_worker = ? THEN '[]' ELSE active_workers END
+                    WHERE worker_id = ? AND status = 'assigned'
+                ''', (worker_id, worker_id, worker_id))
+                cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ?', (worker_id,))
         
         conn.commit()
 
