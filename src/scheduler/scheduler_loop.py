@@ -873,9 +873,16 @@ def validate_plan(plan_data):
     return True
 
 def _release_worker_from_job(job_id, worker_id):
-    """Retire un worker de la liste des active_workers d'un job et libère assigned_job_id."""
+    """Retire un worker de la liste des active_workers d'un job et libère assigned_job_id
+    uniquement s'il n'exécute plus aucun autre nœud actif pour ce job."""
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        remaining = cursor.execute(
+            "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND worker_id = ? AND status IN ('running', 'preempting')",
+            (job_id, worker_id),
+        ).fetchone()[0]
+        if remaining > 0:
+            return
         cursor.execute('SELECT active_workers FROM jobs WHERE job_id = ?', (job_id,))
         row = cursor.fetchone()
         if row:
@@ -887,8 +894,49 @@ def _release_worker_from_job(job_id, worker_id):
                                    (json.dumps(active), job_id))
             except Exception:
                 pass
-        cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ?', (worker_id,))
+        cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ? AND assigned_job_id = ?', (worker_id, job_id))
         conn.commit()
+
+
+def _should_home_runner_yield(job_id, worker_id, runner_id):
+    """Arbitrage atomique sur home_worker lorsqu'aucun nœud prêt n'est admissible :
+    conserve exactement 1 runner en 'wait' pour le job sur home_worker et fait 'yield'
+    tous les runners surnuméraires afin de ne pas saturer les slots du worker."""
+    if not runner_id:
+        return False
+    timeout_window = f"-{int(RUNNER_HEARTBEAT_TIMEOUT_S)} seconds"
+    with get_db_conn() as conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        other_running = cursor.execute('''
+            SELECT 1 FROM job_nodes
+            WHERE job_id = ? AND worker_id = ? AND status IN ('running', 'preempting')
+              AND (runner_id IS NULL OR runner_id != ?)
+            LIMIT 1
+        ''', (job_id, worker_id, runner_id)).fetchone()
+        other_waiting = cursor.execute('''
+            SELECT 1 FROM runner_heartbeats
+            WHERE job_id = ? AND worker_id = ? AND runner_id != ?
+              AND last_seen >= datetime('now', ?)
+            LIMIT 1
+        ''', (job_id, worker_id, runner_id, timeout_window)).fetchone()
+        if other_running or other_waiting:
+            cursor.execute(
+                'DELETE FROM runner_heartbeats WHERE job_id = ? AND runner_id = ?',
+                (job_id, runner_id),
+            )
+            conn.commit()
+            return True
+        cursor.execute('''
+            INSERT INTO runner_heartbeats (job_id, runner_id, worker_id, current_node, last_seen)
+            VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)
+            ON CONFLICT(job_id, runner_id) DO UPDATE SET
+                worker_id = excluded.worker_id,
+                current_node = NULL,
+                last_seen = CURRENT_TIMESTAMP
+        ''', (job_id, runner_id, worker_id))
+        conn.commit()
+        return False
 
 def handle_next_node(req):
     """
@@ -1170,6 +1218,8 @@ def handle_next_node(req):
             has_unresolved = any(n["status"] in ("pending", "ready", "running") for n in job_nodes)
             if not has_unresolved:
                 return {"action": "finish"}
+            if _should_home_runner_yield(job_id, worker_id, runner_id):
+                return {"action": "yield"}
             return {"action": "wait"}
         else:
             _release_worker_from_job(job_id, worker_id)
@@ -1238,6 +1288,8 @@ def handle_next_node(req):
 
     if assigned_node is None:
         if is_home:
+            if _should_home_runner_yield(job_id, worker_id, runner_id):
+                return {"action": "yield"}
             return {"action": "wait"}
         else:
             _release_worker_from_job(job_id, worker_id)

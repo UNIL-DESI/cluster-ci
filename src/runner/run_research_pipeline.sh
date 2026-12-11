@@ -289,6 +289,7 @@ function cleanup_job_resources() {
     docker rm -f "${MAIN_CONTAINER_NAME}" "${VIEWER_CONTAINER_NAME}" 2>/dev/null || true
     rm -f "${HOST_GUARD_MARKER_FILE:-host_guard_killed.marker}" 2>/dev/null || true
     [ -n "${LOCAL_SOURCE_ARCHIVE:-}" ] && rm -f "$LOCAL_SOURCE_ARCHIVE" 2>/dev/null || true
+    [ -n "${INIT_SCRIPT_HOST:-}" ] && rm -f "$INIT_SCRIPT_HOST" 2>/dev/null || true
 
     log_info "Updating metadata (idle status)..."
     if [ -n "$SAFE_JOB_ID" ]; then
@@ -386,6 +387,12 @@ if [ "$IS_LOCAL" = "1" ]; then
 
     log_success "[LOCAL MODE] Source code extracted and local Git initialized."
 else
+    # Serialize GitOps repo clone/fetch/checkout/reset across concurrent runners of the same repo on this host.
+    GIT_SYNC_LOCK_KEY=$(printf '%s' "$TARGET_REPO" | tr -c 'a-zA-Z0-9_.-' '_')
+    GIT_SYNC_LOCK="/tmp/cluster-ci-git-init-${GIT_SYNC_LOCK_KEY}.lock"
+    exec 8>"$GIT_SYNC_LOCK"
+    flock 8
+
     if [ ! -d "$REPO_BASENAME/.git" ]; then
         if [ -d "$REPO_BASENAME" ]; then
             log_warn "[Step 2.1/3] Removing incomplete repository directory '$REPO_BASENAME' lacking .git before cloning..."
@@ -473,6 +480,9 @@ else
 
     # Register current commit hash for traceability
     git rev-parse HEAD > .cluster-ci-commit
+
+    flock -u 8
+    exec 8>&-
 
     log_success "Git tree synchronized. Artifacts (.dvc/cache etc.) preserved for reuse."
 fi
@@ -707,7 +717,8 @@ docker run -d \
 # pip --prefix /home/user/.local installs to /home/user/.local/local/lib/python3.X/dist-packages/
 # The .pth is ephemeral (lost on container rebuild) so we recreate it every time.
 # We use a temp script to avoid all escaping issues with docker exec.
-cat > /tmp/_cluster_ci_init.sh << 'INIT_SCRIPT'
+INIT_SCRIPT_HOST="/tmp/_cluster_ci_init_${SAFE_RUNNER_ID:-${SAFE_JOB_ID:-$$}}_$$.sh"
+cat > "$INIT_SCRIPT_HOST" << 'INIT_SCRIPT'
 #!/bin/bash
 chown -R "$1" /home/user
 [ -d /opt/Automodel ] && chmod -R a+rX /opt/Automodel 2>/dev/null || true
@@ -749,7 +760,9 @@ STUBEOF
     fi
 fi
 INIT_SCRIPT
-docker cp /tmp/_cluster_ci_init.sh "${MAIN_CONTAINER_NAME}":/tmp/_cluster_ci_init.sh
+docker cp "$INIT_SCRIPT_HOST" "${MAIN_CONTAINER_NAME}":/tmp/_cluster_ci_init.sh
+rm -f "$INIT_SCRIPT_HOST"
+INIT_SCRIPT_HOST=""
 docker exec --user root "${MAIN_CONTAINER_NAME}" bash /tmp/_cluster_ci_init.sh "$(id -u):$(id -g)"
 
 # Detect Docker image change: if the cached image marker differs from the

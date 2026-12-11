@@ -2144,13 +2144,20 @@ def update_job_status():
 
                 # Si le worker rapporte un échec global alors que le job a des nœuds DAG:
                 if status == 'failed':
-                    # Identifier les nœuds actifs ou candidats à faire échouer / retenter
-                    if caller_worker or caller_runner:
+                    # Identifier les nœuds actifs du runner fautif uniquement (ne jamais contaminer
+                    # un runner frère sain du même job sur la même machine physique).
+                    if caller_runner:
                         cursor.execute('''
                             SELECT node_name, status, retry_count
                             FROM job_nodes
-                            WHERE job_id = ? AND (worker_id = ? OR runner_id = ?) AND status = 'running'
-                        ''', (job_id, caller_worker, caller_runner))
+                            WHERE job_id = ? AND runner_id = ? AND status = 'running'
+                        ''', (job_id, caller_runner))
+                    elif caller_worker:
+                        cursor.execute('''
+                            SELECT node_name, status, retry_count
+                            FROM job_nodes
+                            WHERE job_id = ? AND worker_id = ? AND status = 'running'
+                        ''', (job_id, caller_worker))
                     else:
                         cursor.execute('''
                             SELECT node_name, status, retry_count
@@ -2192,13 +2199,19 @@ def update_job_status():
 
                 agg_status = get_aggregated_job_status(job_id)
 
-                # Libérer uniquement le worker / runner appelant
-                if caller_worker:
-                    cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ? AND assigned_job_id = ?', (caller_worker, job_id))
+                # Libérer uniquement le runner appelant ; ne vider assigned_job_id sur le worker
+                # que s'il n'exécute plus aucun autre nœud actif pour ce job.
                 if caller_runner:
                     cursor.execute('DELETE FROM runner_heartbeats WHERE runner_id = ?', (caller_runner,))
                 elif caller_worker:
                     cursor.execute('DELETE FROM runner_heartbeats WHERE job_id = ? AND worker_id = ?', (job_id, caller_worker))
+                if caller_worker:
+                    remaining_on_worker = cursor.execute(
+                        "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND worker_id = ? AND status IN ('running', 'preempting')",
+                        (job_id, caller_worker),
+                    ).fetchone()[0]
+                    if remaining_on_worker == 0:
+                        cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE worker_id = ? AND assigned_job_id = ?', (caller_worker, job_id))
 
                 if agg_status in ['completed', 'failed']:
                     cursor.execute('''

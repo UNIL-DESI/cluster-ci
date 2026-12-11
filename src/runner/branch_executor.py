@@ -397,7 +397,18 @@ class BranchExecutor:
         if is_git:
             wt_path = os.path.join(tempfile.gettempdir(), f"cluster-ci-wt-{self.safe_job_id}-{safe_runner}")
             target_rev = self.start_commit if (self.start_commit and self.start_commit != "HEAD") else "HEAD"
+            lock_handle = None
             try:
+                # Share the same per-repo flock as run_research_pipeline.sh so concurrent
+                # GitOps checkout/reset never races with git worktree prune/add on this host.
+                try:
+                    import fcntl
+                    repo_lock_key = re.sub(r"[^a-zA-Z0-9_.-]", "_", self.target_repo)
+                    lock_path = os.path.join(tempfile.gettempdir(), f"cluster-ci-git-init-{repo_lock_key}.lock")
+                    lock_handle = open(lock_path, "w", encoding="utf-8")
+                    fcntl.flock(lock_handle, fcntl.LOCK_EX)
+                except ImportError:
+                    lock_handle = None
                 subprocess.run(["git", "worktree", "remove", "--force", wt_path], cwd=self.main_repo_dir, capture_output=True)
                 subprocess.run(["git", "worktree", "prune"], cwd=self.main_repo_dir, capture_output=True)
                 if os.path.exists(wt_path):
@@ -408,6 +419,18 @@ class BranchExecutor:
                     capture_output=True,
                     text=True
                 )
+            except Exception as e:
+                if isinstance(e, RuntimeError):
+                    raise
+                raise RuntimeError(f"Failed to create isolated worktree for runner {self.runner_id}: {e}") from e
+            finally:
+                if lock_handle is not None:
+                    try:
+                        import fcntl
+                        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                    finally:
+                        lock_handle.close()
+            try:
                 if res.returncode == 0 and os.path.isdir(wt_path):
                     self.worktree_dir = wt_path
                     self.repo_dir = wt_path

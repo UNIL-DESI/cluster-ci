@@ -1433,10 +1433,18 @@ def execute_job(job):
         logger.error(f"Failed to write job secrets: {e}")
 
     log_path = os.path.join(LOGS_DIR, f"{job_id}.log")
-    log_file = open(log_path, 'w', encoding='utf-8')
+    with job_lock:
+        has_sibling_runner = any(
+            rid != runner_id and ex.get("job_id") == job_id
+            for rid, ex in active_executors.items()
+        )
+    # In parallel mode, multiple runners for the same job_id can run concurrently
+    # (or sequentially) on the same worker; append instead of truncating live logs.
+    log_mode = 'a' if (is_parallel and (has_sibling_runner or os.path.exists(log_path))) else 'w'
+    log_file = open(log_path, log_mode, encoding='utf-8')
 
     # Log cancellation notifications if any previous runs were cancelled by this submission
-    if env_vars:
+    if env_vars and log_mode == 'w':
         try:
             parsed_vars = json.loads(env_vars) if isinstance(env_vars, str) else env_vars
             if parsed_vars and "CLUSTER_CANCELLED_RUNS" in parsed_vars:
@@ -1449,9 +1457,9 @@ def execute_job(job):
             logger.error(f"Failed to write cancellation notifications to log: {e}")
 
     try:
-        # Delete stale port file from previous runs
+        # Delete stale port file from previous runs (skip if a sibling runner of the same job is active)
         port_file = os.path.join(REPOS_DIR, workspace_key, ".cluster-ci-viewer-port")
-        if os.path.exists(port_file):
+        if not has_sibling_runner and os.path.exists(port_file):
             try:
                 os.remove(port_file)
             except Exception as e:
