@@ -1059,33 +1059,41 @@ def submit_job():
 
         required_hashes = []
     else:
-        # Standard GHA / Git mode: Shallow clone to get dvc.lock
-        required_hashes = []
-        repo_url = f"https://github.com/{repo}.git"
+        # Standard GHA / Git mode: reuse pre-extracted dvc.lock MD5 hashes from submit_job when provided
+        # (avoids cloning 100+ MB repositories synchronously inside /submit_job). Fallback: blobless sparse clone.
+        supplied_hashes = data.get("required_hashes")
+        if isinstance(supplied_hashes, list) and all(isinstance(h, str) for h in supplied_hashes):
+            required_hashes = list(set(supplied_hashes))
+        else:
+            required_hashes = []
+            repo_url = f"https://github.com/{repo}.git"
 
-        # Prioritize token from submit_job (gh_token) over local GITHUB_PAT
-        pat = gh_token or os.environ.get("GITHUB_PAT")
-        git_env = _git_auth_env(pat)
+            # Prioritize token from submit_job (gh_token) over local GITHUB_PAT
+            pat = gh_token or os.environ.get("GITHUB_PAT")
+            git_env = _git_auth_env(pat)
 
-        tmp_dir = tempfile.mkdtemp()
-        try:
-            # Shallow clone to get dvc.lock
-            subprocess.run(["git", "-c", "credential.helper=", "clone", "--depth", "1", "--branch", branch, "--no-checkout", repo_url, tmp_dir],
-                           check=True, capture_output=True, timeout=30, env=git_env)
-            # Checkout dvc.lock
-            res = subprocess.run(["git", "checkout", "origin/" + branch, "--", "dvc.lock"],
-                                 cwd=tmp_dir, capture_output=True, timeout=10, env=git_env)
-            if res.returncode == 0:
-                lock_path = os.path.join(tmp_dir, "dvc.lock")
-                if os.path.exists(lock_path):
-                    with open(lock_path, 'r') as f:
-                        content = f.read()
-                        # Extract MD5 hashes
-                        required_hashes = list(set(re.findall(r'md5:\s*([a-f0-9]{32})', content)))
-        except Exception as e:
-            app.logger.error(f"Metadata extraction failed for {repo}@{branch}: {e}")
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir = tempfile.mkdtemp()
+            try:
+                # Blobless sparse shallow clone to fetch ONLY dvc.lock (avoids downloading all repo blobs)
+                subprocess.run(
+                    ["git", "-c", "credential.helper=", "clone", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", branch, repo_url, tmp_dir],
+                    check=True, capture_output=True, timeout=30, env=git_env
+                )
+                res = subprocess.run(
+                    ["git", "-c", "credential.helper=", "sparse-checkout", "set", "--no-cone", "/dvc.lock"],
+                    cwd=tmp_dir, capture_output=True, timeout=10, env=git_env
+                )
+                if res.returncode == 0:
+                    lock_path = os.path.join(tmp_dir, "dvc.lock")
+                    if os.path.exists(lock_path):
+                        with open(lock_path, 'r', encoding='utf-8', errors='ignore') as f:
+                            content = f.read()
+                            # Extract MD5 hashes
+                            required_hashes = list(set(re.findall(r'md5:\s*([a-f0-9]{32})', content)))
+            except Exception as e:
+                app.logger.error(f"Metadata extraction failed for {repo}@{branch}: {e}")
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # 1. AUTO-CANCELLATION: Automatically cancel active jobs according to branch category
     # - Draft branches (cluster-draft/* or local-draft/*): Cancel active draft jobs

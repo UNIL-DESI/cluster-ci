@@ -730,7 +730,17 @@ def submit_job(headnode_url, repo, branch, gh_token=None, env_vars=None, commit_
                         n["scheduling_priority"] = job_priority
             payload["plan"] = plan
 
-        resp = requests.post(f"{headnode_url}/submit_job", json=payload, headers=headers, timeout=10, allow_redirects=False)
+        required_hashes = None
+        if not is_local and target_repo_dir:
+            lock_path = os.path.join(os.path.abspath(target_repo_dir), "dvc.lock")
+            if os.path.isfile(lock_path):
+                with open(lock_path, "r", encoding="utf-8", errors="ignore") as _lf:
+                    required_hashes = list(set(re.findall(r"md5:\s*([a-f0-9]{32})", _lf.read())))
+        if required_hashes is not None:
+            payload["required_hashes"] = required_hashes
+
+        # Connect timeout 10s, read timeout 60s (covers server-side clone/checkout + SQLite DAG init headroom)
+        resp = requests.post(f"{headnode_url}/submit_job", json=payload, headers=headers, timeout=(10, 60), allow_redirects=False)
         if resp.status_code >= 400:
             err_msg = resp.text
             try:
