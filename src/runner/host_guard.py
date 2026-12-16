@@ -621,14 +621,22 @@ def docker_resource_args(
                     except Exception:
                         pass
                 if isinstance(gpu_ids, (list, tuple, set)):
-                    ids_str = ",".join(str(g) for g in gpu_ids)
+                    id_list = [str(g).strip() for g in gpu_ids if str(g).strip()]
                 else:
-                    ids_str = str(gpu_ids).strip("[] ")
-                # Docker parses --gpus as CSV: quote the device list inside the
-                # argument so multiple IDs do not become Count + DeviceIDs.
-                args.append(f'--gpus="device={ids_str}"')
-                args.append(f'--env=NVIDIA_VISIBLE_DEVICES={ids_str}')
-                logical_ids = ','.join(str(i) for i in range(len(ids_str.split(','))))
+                    id_list = [x.strip() for x in str(gpu_ids).strip("[] ").split(",") if x.strip()]
+                ids_str = ",".join(id_list)
+                if host_profile.get("cdi_enabled") is True:
+                    # Native Docker CDI mounts only the allocated GPU device nodes without
+                    # invoking legacy nvidia-container-cli (immune to unrelated fallen-off GPUs
+                    # and systemd daemon-reload cgroup resets).
+                    for gid in id_list:
+                        args.append(f'--device=nvidia.com/gpu={gid}')
+                else:
+                    # Docker parses --gpus as CSV: quote the device list inside the
+                    # argument so multiple IDs do not become Count + DeviceIDs.
+                    args.append(f'--gpus="device={ids_str}"')
+                    args.append(f'--env=NVIDIA_VISIBLE_DEVICES={ids_str}')
+                logical_ids = ','.join(str(i) for i in range(len(id_list)))
                 args.append(f'--env=CUDA_VISIBLE_DEVICES={logical_ids}')
             else:
                 raise ValueError(f"req_gpus={req_gpus} requested but no gpu_ids assigned")

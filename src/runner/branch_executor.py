@@ -170,6 +170,7 @@ class DockerRunner:
 
     def __init__(self, docker_cmd: str = "docker"):
         self.docker_cmd = docker_cmd
+        self.last_error: str = ""
 
     def create_volume(self, volume_name: str) -> int:
         res = subprocess.run([self.docker_cmd, "volume", "create", volume_name], capture_output=True)
@@ -265,6 +266,12 @@ class DockerRunner:
         cmd.extend([image, "-f", "/dev/null"])
 
         res = subprocess.run(cmd, capture_output=True, text=True, env=proc_env)
+        if res.returncode != 0:
+            self.last_error = (res.stderr or res.stdout or "").strip()
+            if self.last_error:
+                logger.error("docker run failed (code %d) for %s: %s", res.returncode, container_name, self.last_error[:600])
+        else:
+            self.last_error = ""
         return res.returncode
 
     def stop_container(self, container_name: str, timeout: int = 25) -> int:
@@ -1013,7 +1020,9 @@ class BranchExecutor:
             git_common_dir=os.path.join(self.main_repo_dir, '.git') if self.worktree_dir else None,
         )
         if ret != 0:
-            raise RuntimeError(f"docker run failed for {container_name} (code {ret})")
+            detail = getattr(self.docker, "last_error", "") or ""
+            suffix = f": {detail[:600]}" if detail else ""
+            raise RuntimeError(f"docker run failed for {container_name} (code {ret}){suffix}")
 
         self.current_container = container_name
         self.current_image = image
@@ -1302,7 +1311,27 @@ class BranchExecutor:
                 elif action == "switch_image":
                     self.stop_current_container()
                     if image:
-                        self.start_container_for_image(image, resources)
+                        try:
+                            self.start_container_for_image(image, resources)
+                        except Exception as err:
+                            logger.error("Échec du démarrage ou de la vérification du conteneur pour le nœud %s: %s", target_node, err)
+                            err_str = str(err)
+                            if "package verification" in err_str.lower() or "fail-fast" in err_str.lower():
+                                fail_reason = "PackageVerificationFailed"
+                            elif "smart_install" in err_str.lower():
+                                fail_reason = "SmartInstallFailed"
+                            else:
+                                fail_reason = "ContainerStartFailed"
+                            if not target_node:
+                                raise
+                            node_for_req = target_node
+                            status_for_req = "failed"
+                            duration_for_req = 0.0
+                            exit_code_for_req = 1
+                            error_message_for_req = err_str
+                            failure_reason_for_req = fail_reason
+                            self.current_node = None
+                            continue
                     if not target_node:
                         node_for_req = None
                         status_for_req = None

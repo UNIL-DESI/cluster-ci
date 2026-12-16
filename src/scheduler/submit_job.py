@@ -1365,19 +1365,47 @@ def wait_for_job(headnode_url, job_id, branch=None, repo_dir=None):
             # Controlled GHA timeout handoff: when a long job (e.g. extra_low unlimited or low 48h
             # on a legacy 24h GHA workflow) approaches GHA's timeout-minutes limit, hand off the
             # ppng.io live log relay to the Headnode and exit cleanly so GHA never kills the job.
+            # Fail-Fast: NEVER report GHA success (exit 0) if the job is stuck crashing in bootstrap
+            # without any stage ever running or completing.
             if (in_github_actions or handoff_override) and status in ("pending", "assigned", "running"):
                 job_max_hours = job.get("max_runtime_hours")
-                needs_handoff = (
+                exceeds_gha_limit = (
                     job_max_hours is None
                     or float(job_max_hours) <= 0
-                    or (float(job_max_hours) * 60.0) > max(1, gha_timeout_minutes - 5)
+                    or (float(job_max_hours) * 60.0) > float(gha_timeout_minutes)
                 )
-                if needs_handoff:
+                has_active_or_done_node = (
+                    bool(nodes_data)
+                    and isinstance(nodes_data, list)
+                    and any(
+                        isinstance(n, dict) and n.get("status") in ("running", "done")
+                        for n in nodes_data
+                    )
+                )
+                is_crashing_without_progress = bool(
+                    (job.get("retry_count") or 0) > 0
+                    and status == "running"
+                    and job.get("runtime_anchor_at") is None
+                    and not has_active_or_done_node
+                )
+                needs_handoff = exceeds_gha_limit or (
+                    status == "running" and (not nodes_data or has_active_or_done_node)
+                )
+                if needs_handoff or is_crashing_without_progress:
                     if handoff_override:
                         handoff_after_s = max(1.0, float(handoff_override))
                     else:
                         handoff_after_s = max(60.0, (gha_timeout_minutes - 5) * 60.0)
                     if (time.monotonic() - wait_start_mono) >= handoff_after_s:
+                        if is_crashing_without_progress:
+                            print(
+                                f"\n❌ Error: Job {job_id} approached the {gha_timeout_minutes} min GitHub Actions limit "
+                                f"after {job.get('retry_count')} failed runner attempt(s) with no stage ever running. "
+                                f"Refusing to report GitHub Actions success.",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            return 1
                         relay_sha = (
                             os.environ.get("CALLER_COMMIT_SHA")
                             or os.environ.get("GITHUB_SHA")

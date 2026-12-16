@@ -653,10 +653,22 @@ echo "$VIEWER_PORT" > .cluster-ci-viewer-port
 
 # GPU flag determination (A16: device-specific reservation only)
 DOCKER_GPU_FLAG=()
+GPU_REQ_IDS=""
 if [ -n "$CLUSTER_CI_GPU_IDS" ]; then
-    DOCKER_GPU_FLAG=(--gpus "\"device=${CLUSTER_CI_GPU_IDS}\"")
+    GPU_REQ_IDS="$CLUSTER_CI_GPU_IDS"
 elif [ "${CLUSTER_CI_GPU_REQUIRED:-0}" = "1" ] || [ "${VRAM_LIMIT:-0}" != "0" ]; then
-    DOCKER_GPU_FLAG=(--gpus '"device=0"')
+    GPU_REQ_IDS="0"
+fi
+if [ -n "$GPU_REQ_IDS" ]; then
+    if [ "${CLUSTER_CI_CDI_ENABLED:-0}" = "1" ]; then
+        IFS=',' read -ra _GPU_ID_ARR <<< "$GPU_REQ_IDS"
+        for _gid in "${_GPU_ID_ARR[@]}"; do
+            _gid=$(echo "$_gid" | xargs)
+            [ -n "$_gid" ] && DOCKER_GPU_FLAG+=(--device "nvidia.com/gpu=${_gid}")
+        done
+    else
+        DOCKER_GPU_FLAG=(--gpus "\"device=${GPU_REQ_IDS}\"")
+    fi
 fi
 
 ollama_cache="${OLLAMA_CACHE_DIR:-}"

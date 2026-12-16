@@ -980,6 +980,75 @@ def parse_nvidia_smi_output(stdout_text, total_ram_gb=None, available_ram_gb=Non
         "gpu_details": gpu_details
     }
 
+_cdi_cache = {"checked_at": 0.0, "enabled": False}
+_cuda_health_cache = {"checked_at": 0.0, "healthy": True, "code": 0}
+
+
+def is_docker_cdi_enabled(cache_ttl_s=60.0):
+    """Return True when Docker reports active CDI spec dirs and an NVIDIA CDI spec exists."""
+    now = time.monotonic()
+    if _cdi_cache["checked_at"] > 0.0 and (now - _cdi_cache["checked_at"]) < cache_ttl_s:
+        return _cdi_cache["enabled"]
+    enabled = False
+    spec_paths = ("/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml")
+    if any(os.path.isfile(p) for p in spec_paths):
+        try:
+            res = subprocess.run(
+                ["docker", "info", "--format", "{{json .CDISpecDirs}}"],
+                capture_output=True, text=True, timeout=5
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                dirs = json.loads(res.stdout.strip())
+                if isinstance(dirs, list) and any(
+                    os.path.isfile(os.path.join(d, "nvidia.yaml")) for d in dirs if isinstance(d, str)
+                ):
+                    enabled = True
+        except Exception as e:
+            logger.debug(f"Docker CDI detection failed: {e}")
+    _cdi_cache["checked_at"] = now
+    _cdi_cache["enabled"] = enabled
+    return enabled
+
+
+def check_cuda_runtime_healthy(cache_ttl_s=60.0):
+    """Verify host libcuda cuInit(0) == 0 in an isolated subprocess (detects poisoned driver/UVM after Xid 79)."""
+    now = time.monotonic()
+    if _cuda_health_cache["checked_at"] > 0.0 and (now - _cuda_health_cache["checked_at"]) < cache_ttl_s:
+        return _cuda_health_cache["healthy"], _cuda_health_cache["code"]
+    healthy = True
+    code = 0
+    probe = (
+        "import ctypes, sys\n"
+        "try:\n"
+        "    lib = ctypes.CDLL('libcuda.so.1')\n"
+        "except OSError:\n"
+        "    print('NO_LIBCUDA')\n"
+        "    sys.exit(0)\n"
+        "rc = int(lib.cuInit(0))\n"
+        "print(rc)\n"
+        "sys.exit(0 if rc == 0 else 1)\n"
+    )
+    try:
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=5)
+        out = (res.stdout or "").strip()
+        if out == "NO_LIBCUDA":
+            healthy, code = True, 0
+        elif res.returncode != 0:
+            healthy = False
+            code = int(out) if out.lstrip("-").isdigit() else res.returncode
+        else:
+            healthy, code = True, 0
+    except subprocess.TimeoutExpired:
+        healthy, code = False, -1
+    except Exception as e:
+        logger.debug(f"CUDA runtime probe skipped due to error: {e}")
+        healthy, code = True, 0
+    _cuda_health_cache["checked_at"] = now
+    _cuda_health_cache["healthy"] = healthy
+    _cuda_health_cache["code"] = code
+    return healthy, code
+
+
 def get_gpu_info():
     """Detects GPU name, per-GPU VRAM, GPU count, available VRAM, and unified memory via nvidia-smi.
     Returns (gpu_name, total_vram_gb, gpu_count, available_vram_gb, vram_per_gpu, unified_memory).
@@ -996,6 +1065,21 @@ def get_gpu_info():
             )
         if res.returncode == 0 and res.stdout.strip():
             data = parse_nvidia_smi_output(res.stdout)
+            if data["gpu_count"] > 0:
+                cuda_ok, cuda_code = check_cuda_runtime_healthy()
+                if not cuda_ok:
+                    logger.critical(
+                        f"❌ CRITICAL: Host CUDA runtime unhealthy (cuInit returned {cuda_code}); "
+                        f"advertising 0 GPUs so GPU jobs are not scheduled onto a broken driver."
+                    )
+                    return (
+                        f"UNHEALTHY CUDA (cuInit={cuda_code})",
+                        0.0,
+                        0,
+                        0.0,
+                        [],
+                        0,
+                    )
             return (
                 data["gpu_name"],
                 data["total_vram_gb"],
@@ -1102,6 +1186,7 @@ def get_runner_host_profile():
         "gpu_name": gpu_name,
         "unified_memory": bool(unified),
         "arch": get_arch_info(),
+        "cdi_enabled": is_docker_cdi_enabled(),
     }
 
 
@@ -1408,7 +1493,9 @@ def execute_job(job):
         logger.info(f"Parallel mode configured: runner_id={runner_id}, job_id={job_id}, headnode={HEADNODE_URL}")
 
     # Worker-owned hardware metadata; job secrets never replace the parent context.
-    env["CLUSTER_CI_HOST_PROFILE"] = json.dumps(get_runner_host_profile())
+    runner_host_profile = get_runner_host_profile()
+    env["CLUSTER_CI_HOST_PROFILE"] = json.dumps(runner_host_profile)
+    env["CLUSTER_CI_CDI_ENABLED"] = "1" if runner_host_profile.get("cdi_enabled") else "0"
 
     secrets_file = None
     parsed_vars = {}
@@ -1442,6 +1529,7 @@ def execute_job(job):
     # (or sequentially) on the same worker; append instead of truncating live logs.
     log_mode = 'a' if (is_parallel and (has_sibling_runner or os.path.exists(log_path))) else 'w'
     log_file = open(log_path, log_mode, encoding='utf-8')
+    log_start_offset = log_file.tell()
 
     # Log cancellation notifications if any previous runs were cancelled by this submission
     if env_vars and log_mode == 'w':
@@ -1664,24 +1752,56 @@ def execute_job(job):
             update_job_status(job_id, 'completed', exit_code, commit_hash=commit_hash, runner_id=runner_id, worker_id=WORKER_ID)
         else:
             failure_reason = None
+            error_msg = None
             recent_log_text = ""
             try:
                 log_file.flush()
                 if hasattr(log_file, "name") and os.path.exists(log_file.name):
+                    file_size = os.path.getsize(log_file.name)
+                    read_from = max(log_start_offset, file_size - 16384)
                     with open(log_file.name, "r", encoding="utf-8", errors="replace") as lf:
-                        lines = lf.readlines()
-                        recent_log_text = "".join(lines[-40:])
+                        lf.seek(read_from)
+                        recent_log_text = lf.read()
             except Exception:
                 pass
             if "PackageVerificationFailed" in recent_log_text or "FAIL-FAST:" in recent_log_text or "Fail-fast package verification failed" in recent_log_text:
                 failure_reason = "PackageVerificationFailed"
             elif "SmartInstallFailed" in recent_log_text:
                 failure_reason = "SmartInstallFailed"
+            elif (
+                exit_code == 125
+                or "docker: Error response from daemon:" in recent_log_text
+                or "nvidia-container-cli:" in recent_log_text
+                or "OCI runtime create failed" in recent_log_text
+            ):
+                failure_reason = "ContainerStartFailed"
             elif exit_code < 0:
                 failure_reason = "Cancelled"
                 logger.info(f"Job {job_id} was killed (exit code {exit_code})")
 
-            update_job_status(job_id, 'failed', exit_code, commit_hash=commit_hash, runner_id=runner_id, worker_id=WORKER_ID, failure_reason=failure_reason)
+            if exit_code > 0 and recent_log_text:
+                matched_lines = [
+                    ln.strip() for ln in recent_log_text.splitlines()
+                    if ln.strip() and any(
+                        tok in ln for tok in (
+                            "docker: Error response from daemon:",
+                            "nvidia-container-cli:",
+                            "OCI runtime create failed",
+                            "❌",
+                            "Error:",
+                        )
+                    )
+                ]
+                if matched_lines:
+                    error_msg = " | ".join(matched_lines[-3:])[:600]
+                elif failure_reason == "ContainerStartFailed":
+                    error_msg = f"Container failed to start on {HOSTNAME} (exit code {exit_code})"
+
+            update_job_status(
+                job_id, 'failed', exit_code,
+                commit_hash=commit_hash, runner_id=runner_id, worker_id=WORKER_ID,
+                error_message=error_msg, failure_reason=failure_reason
+            )
 
     except Exception as e:
         logger.error(f"Execution failed: {e}")

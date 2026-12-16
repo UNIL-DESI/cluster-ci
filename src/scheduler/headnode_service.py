@@ -2072,6 +2072,7 @@ def update_job_status():
                     SET status = 'blocked', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
                     WHERE job_id = ? AND status IN ('ready', 'pending', 'running', 'preempting')
                 ''', (job_id,))
+                _stop_detached_log_relay(job_id)
                 cleanup_local_archive(job_id)
             else:
                 still_running_nodes = cursor.execute(
@@ -2149,6 +2150,11 @@ def update_job_status():
                 caller_worker = data.get('worker_id') or data.get('worker')
                 caller_runner = data.get('runner_id')
                 max_retries = int(os.environ.get("CLUSTER_CI_MAX_NODE_RETRIES", "2"))
+                is_external_stop = (
+                    (exit_code is not None and int(exit_code) < 0)
+                    or failure_reason in ("Cancelled", "JobCancelled", "JobPreempted")
+                )
+                active_nodes = []
 
                 # Si le worker rapporte un échec global alors que le job a des nœuds DAG:
                 if status == 'failed':
@@ -2173,17 +2179,40 @@ def update_job_status():
                             WHERE job_id = ? AND status = 'running'
                         ''', (job_id,))
                     active_nodes = cursor.fetchall()
-                    if not active_nodes and not preempting_nodes:
-                        if caller_runner or (exit_code is not None and int(exit_code) < 0) or failure_reason in ("Cancelled", "JobCancelled", "JobPreempted"):
-                            active_nodes = []
-                        else:
-                            cursor.execute('''
-                                SELECT node_name, status, retry_count
-                                FROM job_nodes
-                                WHERE job_id = ? AND status = 'ready' AND COALESCE(preempt_count, 0) == 0
-                                ORDER BY priority DESC, node_name ASC LIMIT 1
-                            ''', (job_id,))
-                            active_nodes = cursor.fetchall()
+                    if not active_nodes and not preempting_nodes and not is_external_stop:
+                        # Bootstrap / pre-node crash (e.g. docker run exit 125 / NVML error before
+                        # branch_executor.py ever claimed a node via /next_node). Never contaminate
+                        # a healthy running sibling node: attribute only to an unclaimed 'ready' node
+                        # eligible for caller_worker so retry_count advances and fails fast.
+                        cursor.execute('''
+                            SELECT node_name, status, retry_count, resources
+                            FROM job_nodes
+                            WHERE job_id = ? AND status = 'ready'
+                            ORDER BY priority DESC, node_name ASC
+                        ''', (job_id,))
+                        ready_candidates = cursor.fetchall()
+                        selected_ready = None
+                        if caller_worker and ready_candidates:
+                            w_row = cursor.execute(
+                                'SELECT worker_id, hostname FROM workers WHERE worker_id = ?',
+                                (caller_worker,),
+                            ).fetchone()
+                            w_ids = {caller_worker}
+                            if w_row and w_row["hostname"]:
+                                w_ids.add(w_row["hostname"])
+                            for rc_row in ready_candidates:
+                                try:
+                                    rc_res = json.loads(rc_row["resources"] or "{}")
+                                except Exception:
+                                    rc_res = {}
+                                allowed = rc_res.get("workers")
+                                if not allowed or any(a in w_ids for a in allowed):
+                                    selected_ready = rc_row
+                                    break
+                        elif ready_candidates and not caller_worker:
+                            selected_ready = ready_candidates[0]
+                        if selected_ready is not None:
+                            active_nodes = [selected_ready]
 
                     for n_row in active_nodes:
                         n_name = n_row[0]
@@ -2206,6 +2235,35 @@ def update_job_status():
                         )
 
                 agg_status = get_aggregated_job_status(job_id)
+
+                # Circuit breaker: derive failure ceiling mathematically from DAG size & max_retries
+                # so repeated runner bootstrap crashes can never spin-loop indefinitely.
+                new_job_retries = int(job_dict.get('retry_count') or 0)
+                if status == 'failed' and not is_external_stop:
+                    new_job_retries += 1
+                    if agg_status not in ['completed', 'failed']:
+                        total_non_skipped = cursor.execute(
+                            "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND status != 'skipped'",
+                            (job_id,),
+                        ).fetchone()[0]
+                        running_or_done = cursor.execute(
+                            "SELECT COUNT(*) FROM job_nodes WHERE job_id = ? AND status IN ('running', 'preempting', 'done')",
+                            (job_id,),
+                        ).fetchone()[0]
+                        bootstrap_limit = max_retries + 1
+                        global_limit = max(1, total_non_skipped) * (max_retries + 1)
+                        if (running_or_done == 0 and not active_nodes and new_job_retries >= bootstrap_limit) or new_job_retries > global_limit:
+                            app.logger.error(
+                                f"❌ [FAIL-FAST] Job {job_id} exhausted runner failure budget "
+                                f"(retry_count={new_job_retries}, max_retries={max_retries}, running_or_done={running_or_done}); marking failed."
+                            )
+                            agg_status = 'failed'
+                            failure_reason = failure_reason or 'BootstrapRetriesExhausted'
+                            if not err_msg:
+                                err_msg = (
+                                    f"Runner failed {new_job_retries} time(s) during bootstrap/execution "
+                                    f"(exit code {exit_code if exit_code is not None else 1}) without stage completion."
+                                )
 
                 # Libérer uniquement le runner appelant ; ne vider assigned_job_id sur le worker
                 # que s'il n'exécute plus aucun autre nœud actif pour ce job.
@@ -2230,9 +2288,10 @@ def update_job_status():
                             commit_hash = COALESCE(?, commit_hash),
                             error_message = COALESCE(?, error_message),
                             failure_reason = COALESCE(?, failure_reason),
+                            retry_count = ?,
                             gpu_ids = '[]'
                         WHERE job_id = ?
-                    ''', (agg_status, exit_code, commit_hash, err_msg, failure_reason, job_id))
+                    ''', (agg_status, exit_code, commit_hash, err_msg, failure_reason, new_job_retries, job_id))
                     cursor.execute('UPDATE workers SET assigned_job_id = NULL WHERE assigned_job_id = ?', (job_id,))
                     cursor.execute('DELETE FROM runner_heartbeats WHERE job_id = ?', (job_id,))
                     cursor.execute('''
@@ -2240,16 +2299,18 @@ def update_job_status():
                         SET status = 'blocked', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
                         WHERE job_id = ? AND status IN ('ready', 'pending', 'running', 'preempting')
                     ''', (job_id,))
+                    _stop_detached_log_relay(job_id)
                     cleanup_local_archive(job_id)
                 else:
                     cursor.execute('''
                         UPDATE jobs SET
                             status = 'running',
                             commit_hash = COALESCE(?, commit_hash),
+                            error_message = COALESCE(?, error_message),
                             failure_reason = COALESCE(?, failure_reason),
-                            retry_count = COALESCE(retry_count, 0) + 1
+                            retry_count = ?
                         WHERE job_id = ?
-                    ''', (commit_hash, failure_reason, job_id))
+                    ''', (commit_hash, err_msg, failure_reason, new_job_retries, job_id))
             else:
                 cursor.execute('''
                     UPDATE jobs SET
@@ -2269,6 +2330,7 @@ def update_job_status():
                     SET status = 'blocked', worker_id = NULL, runner_id = NULL, gpu_ids = '[]', gpu_indices = '[]'
                     WHERE job_id = ? AND status IN ('ready', 'pending', 'running', 'preempting')
                 ''', (job_id,))
+                _stop_detached_log_relay(job_id)
                 cleanup_local_archive(job_id)
         else:
             cursor.execute('UPDATE jobs SET status = ? WHERE job_id = ?', (status, job_id))
